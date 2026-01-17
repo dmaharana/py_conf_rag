@@ -606,86 +606,596 @@ class MultiInstanceConfluenceClient:
         raise ValueError(f"No valid credentials for instance {instance_name}")
 ```
 
-### 3.2 CQL Search with Instance Preferences
+### 3.2 Advanced CQL Query Builder
+
+```python
+# backend/confluence/cql_builder.py
+"""
+Advanced CQL Query Builder for Confluence Search Optimization
+
+CQL Reference:
+- Field Searches: title, text, space, type, created, lastModified, creator, contributor
+- Operators: =, !=, <, <=, >, >=, ~, !~, IN, NOT IN
+- Functions: currentUser(), now(), startOfDay(), endOfDay()
+- Logical: AND, OR, NOT
+"""
+
+from typing import List, Dict, Any, Optional
+from datetime import datetime, timedelta
+from enum import Enum
+import re
+from dataclasses import dataclass
+
+class SearchField(str, Enum):
+    """Available CQL search fields"""
+    TEXT = "text"
+    TITLE = "title"
+    SPACE = "space"
+    TYPE = "type"
+    CREATED = "created"
+    LAST_MODIFIED = "lastModified"
+    CREATOR = "creator"
+    CONTRIBUTOR = "contributor"
+    LABEL = "label"
+    ANCESTOR = "ancestor"
+
+class SearchOperator(str, Enum):
+    """CQL operators"""
+    EQUALS = "="
+    NOT_EQUALS = "!="
+    CONTAINS = "~"
+    NOT_CONTAINS = "!~"
+    IN = "IN"
+    NOT_IN = "NOT IN"
+    GREATER_THAN = ">"
+    LESS_THAN = "<"
+
+@dataclass
+class QueryTerm:
+    """Represents a single search term with metadata"""
+    term: str
+    importance: float  # 0.0 to 1.0
+    field_preference: List[SearchField]  # Preferred fields to search
+    is_phrase: bool = False  # Whether to search as exact phrase
+    is_required: bool = True  # Whether this term must appear
+
+@dataclass
+class CQLFilter:
+    """Represents a filter condition"""
+    field: SearchField
+    operator: SearchOperator
+    value: Any
+
+class AdvancedCQLBuilder:
+    """
+    Build optimized CQL queries with intelligent term handling.
+
+    Key Optimizations:
+    1. Field-specific searches (title vs text)
+    2. Phrase detection and handling
+    3. Boolean logic optimization
+    4. Relevance boosting through query structure
+    5. Type and date filtering
+    """
+
+    def __init__(self):
+        # Common stop words to filter out
+        self.stop_words = {
+            'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'for',
+            'from', 'has', 'he', 'in', 'is', 'it', 'its', 'of', 'on',
+            'that', 'the', 'to', 'was', 'will', 'with', 'how', 'what',
+            'when', 'where', 'who', 'why', 'can', 'could', 'should'
+        }
+
+        # Technical keywords that should always be preserved
+        self.technical_keywords = {
+            'api', 'rest', 'http', 'https', 'ssl', 'tls', 'oauth',
+            'jwt', 'json', 'xml', 'yaml', 'sql', 'nosql', 'docker',
+            'kubernetes', 'aws', 'gcp', 'azure', 'ci', 'cd', 'git'
+        }
+
+        # Question words that indicate intent
+        self.question_words = {
+            'how', 'what', 'when', 'where', 'why', 'who', 'which'
+        }
+
+    def build_query(
+        self,
+        user_query: str,
+        spaces: Optional[List[str]] = None,
+        filters: Optional[List[CQLFilter]] = None,
+        date_range: Optional[Dict[str, datetime]] = None,
+        boost_recent: bool = True,
+        max_age_days: Optional[int] = None
+    ) -> str:
+        """
+        Build an optimized CQL query from user input.
+
+        Args:
+            user_query: Natural language query from user
+            spaces: List of space keys to search
+            filters: Additional filter conditions
+            date_range: Optional date range for results
+            boost_recent: Whether to prioritize recent content
+            max_age_days: Maximum age of content in days
+
+        Returns:
+            Optimized CQL query string
+        """
+
+        # Step 1: Analyze query and extract terms
+        query_terms = self._analyze_query(user_query)
+
+        # Step 2: Build core search expression
+        search_expression = self._build_search_expression(query_terms)
+
+        # Step 3: Add filters
+        filter_expressions = []
+
+        # Space filter
+        if spaces:
+            filter_expressions.append(self._build_space_filter(spaces))
+
+        # Type filter (always exclude non-pages)
+        filter_expressions.append('type = page')
+
+        # Date filters
+        if date_range:
+            filter_expressions.append(
+                self._build_date_filter(date_range)
+            )
+        elif max_age_days:
+            cutoff = datetime.now() - timedelta(days=max_age_days)
+            filter_expressions.append(
+                f'lastModified >= "{cutoff.strftime("%Y-%m-%d")}"'
+            )
+
+        # Custom filters
+        if filters:
+            for filter_item in filters:
+                filter_expressions.append(
+                    self._build_filter_expression(filter_item)
+                )
+
+        # Step 4: Combine all parts
+        query_parts = [search_expression] + filter_expressions
+        final_query = " AND ".join(f"({part})" for part in query_parts if part)
+
+        return final_query
+
+    def _analyze_query(self, query: str) -> List[QueryTerm]:
+        """
+        Analyze user query and extract meaningful terms with metadata.
+
+        This is intelligence layer that determines:
+        - Which terms are important
+        - Where to search for each term
+        - Whether terms should be treated as phrases
+        """
+
+        # Detect quoted phrases
+        phrases = re.findall(r'"([^"]+)"', query)
+
+        # Remove phrases from query to process remaining terms
+        query_without_phrases = re.sub(r'"[^"]+"', '', query)
+
+        # Extract individual terms
+        raw_terms = re.findall(r'\b\w+\b', query_without_phrases.lower())
+
+        query_terms = []
+
+        # Process phrases first (highest importance)
+        for phrase in phrases:
+            query_terms.append(QueryTerm(
+                term=phrase,
+                importance=1.0,
+                field_preference=[SearchField.TITLE, SearchField.TEXT],
+                is_phrase=True,
+                is_required=True
+            ))
+
+        # Categorize remaining terms
+        important_terms = []
+        optional_terms = []
+
+        for term in raw_terms:
+            # Skip very short terms
+            if len(term) <= 2:
+                continue
+
+            # Technical keywords are always important
+            if term in self.technical_keywords:
+                important_terms.append(term)
+                continue
+
+            # Skip stop words unless they're question words
+            if term in self.stop_words:
+                if term in self.question_words:
+                    # Question words indicate search intent, keep but mark optional
+                    optional_terms.append(term)
+                continue
+
+            # Check if term looks like:
+            # - Acronym (all caps): Important
+            # - Version number: Important
+            # - Camel case: Important (likely product/feature name)
+            if self._is_likely_important(term):
+                important_terms.append(term)
+            else:
+                optional_terms.append(term)
+
+        # Convert to QueryTerm objects
+        for term in important_terms:
+            # Important terms should appear in title OR text
+            query_terms.append(QueryTerm(
+                term=term,
+                importance=0.9,
+                field_preference=[SearchField.TITLE, SearchField.TEXT],
+                is_phrase=False,
+                is_required=True
+            ))
+
+        for term in optional_terms:
+            # Optional terms boost relevance but aren't required
+            query_terms.append(QueryTerm(
+                term=term,
+                importance=0.5,
+                field_preference=[SearchField.TEXT],
+                is_phrase=False,
+                is_required=False
+            ))
+
+        return query_terms
+
+    def _build_search_expression(self, query_terms: List[QueryTerm]) -> str:
+        """
+        Build core search expression with optimized boolean logic.
+
+        Strategy:
+        1. Group terms by field preference
+        2. Use OR within field groups for flexibility
+        3. Use AND between required terms
+        4. Add optional terms with OR to boost relevance
+        """
+
+        if not query_terms:
+            return ""
+
+        required_terms = [t for t in query_terms if t.is_required]
+        optional_terms = [t for t in query_terms if not t.is_required]
+
+        expressions = []
+
+        # Process required terms
+        if required_terms:
+            # Strategy: Each required term must appear in title OR text
+            for term in required_terms:
+                if term.is_phrase:
+                    # Phrase search
+                    title_search = f'title ~ "{term.term}"'
+                    text_search = f'text ~ "{term.term}"'
+                else:
+                    # Word search - use wildcards for partial matches
+                    # This helps with plurals, tenses, etc.
+                    title_search = f'title ~ "{term.term}*"'
+                    text_search = f'text ~ "{term.term}*"'
+
+                # Must appear in title OR text
+                expressions.append(f'({title_search} OR {text_search})')
+
+            # Combine required expressions with AND
+            required_expression = " AND ".join(expressions)
+        else:
+            required_expression = ""
+
+        # Process optional terms (boost relevance)
+        if optional_terms:
+            optional_expressions = []
+            for term in optional_terms:
+                optional_expressions.append(f'text ~ "{term.term}*"')
+
+            # Combine optional terms with OR
+            optional_expression = " OR ".join(optional_expressions)
+
+            # Add to query
+            if required_expression:
+                # Required AND (any optional)
+                final_expression = f'{required_expression} AND ({optional_expression})'
+            else:
+                # Only optional terms
+                final_expression = optional_expression
+        else:
+            final_expression = required_expression
+
+        return final_expression
+
+    def _build_space_filter(self, spaces: List[str]) -> str:
+        """Build space filter expression"""
+        if len(spaces) == 1:
+            return f'space = "{spaces[0]}"'
+        else:
+            space_conditions = [f'space = "{space}"' for space in spaces]
+            return " OR ".join(space_conditions)
+
+    def _build_date_filter(self, date_range: Dict[str, datetime]) -> str:
+        """Build date range filter"""
+        conditions = []
+
+        if 'start' in date_range:
+            start_str = date_range['start'].strftime('%Y-%m-%d')
+            conditions.append(f'lastModified >= "{start_str}"')
+
+        if 'end' in date_range:
+            end_str = date_range['end'].strftime('%Y-%m-%d')
+            conditions.append(f'lastModified <= "{end_str}"')
+
+        return " AND ".join(conditions)
+
+    def _build_filter_expression(self, filter_item: CQLFilter) -> str:
+        """Build a single filter expression"""
+        field = filter_item.field.value
+        op = filter_item.operator.value
+        value = filter_item.value
+
+        # Format value based on type
+        if isinstance(value, str):
+            formatted_value = f'"{value}"'
+        elif isinstance(value, (list, tuple)):
+            formatted_value = f'({",".join(f\'"{v}"\' for v in value)})'
+        else:
+            formatted_value = str(value)
+
+        return f'{field} {op} {formatted_value}'
+
+    def _is_likely_important(self, term: str) -> bool:
+        """
+        Heuristic to determine if a term is likely important.
+
+        Important indicators:
+        - All caps (acronym)
+        - Contains numbers (version, ID)
+        - Long (> 8 chars, likely specific term)
+        - CamelCase pattern
+        """
+
+        # All caps (but not too short)
+        if term.isupper() and len(term) > 2:
+            return True
+
+        # Contains numbers (versions, IDs, etc.)
+        if any(c.isdigit() for c in term):
+            return True
+
+        # Long terms are usually specific
+        if len(term) > 8:
+            return True
+
+        # Check for CamelCase (original query before lowercasing)
+        # This is a simplification - you'd check the original
+
+        return False
+```
+
+### 3.3 Enhanced Confluence Search Service
 
 ```python
 # backend/confluence/search.py
 from typing import List, Dict, Any, Optional
 import asyncio
+import logging
 from app.confluence.client import MultiInstanceConfluenceClient
+from app.confluence.cql_builder import AdvancedCQLBuilder
 from app.db.models import UserPreference
 from app.utils.retry import retry_with_backoff
 from sqlalchemy.ext.asyncio import AsyncSession
 
-class ConfluenceSearchService:
+logger = logging.getLogger(__name__)
+
+class EnhancedConfluenceSearchService:
+    """
+    Enhanced search service with advanced CQL capabilities.
+    """
+
     def __init__(self, db: AsyncSession = None):
         self.client_manager = MultiInstanceConfluenceClient()
         self.db = db
+        self.cql_builder = AdvancedCQLBuilder()
 
     @retry_with_backoff(max_retries=5, base_delay=1000)
-    async def search_with_preferences(
+    async def smart_search(
         self,
         query: str,
         user_id: Optional[int] = None,
         user_preferences: Optional[UserPreference] = None,
         user_tokens: Optional[Dict[str, Any]] = None,
-        max_results_per_instance: int = 10,
-        db: AsyncSession = None
+        max_results: int = 10,
+        use_query_expansion: bool = False,
+        boost_recent: bool = True,
+        max_age_days: Optional[int] = 365
     ) -> List[Dict[str, Any]]:
-        """Search Confluence based on user preferences"""
+        """
+        Smart search with advanced CQL query building.
 
-        # Use instance db if not provided
-        if db is None:
-            db = self.db
+        Features:
+        - Intelligent term extraction
+        - Field-specific searching
+        - Optional query expansion
+        - Result deduplication
+        - Multi-instance aggregation
+        """
 
-        # Determine which instances to search
+        # Get instances to search
         instances_to_search = await self._get_instances_to_search(
-            user_id=user_id,
-            user_preferences=user_preferences
+            user_id, user_preferences
         )
 
-        # Get clients for each instance
-        clients = {}
+        if not instances_to_search:
+            return []
+
+        # Optionally expand query
+        queries_to_run = [query]
+        if use_query_expansion:
+            expanded = await self._expand_query(query)
+            queries_to_run.extend(expanded)
+
+        # Search each instance with each query
+        all_results = []
+
         for instance_name in instances_to_search:
+            # Get spaces for this instance
+            spaces = await self._get_spaces_to_search(
+                instance_name, user_preferences
+            )
+
+            # Get client
             user_token = user_tokens.get(instance_name) if user_tokens else None
             try:
-                clients[instance_name] = self.client_manager.get_client_for_user(
+                client = self.client_manager.get_client_for_user(
                     instance_name=instance_name,
                     user_token=user_token
                 )
             except Exception as e:
-                print(f"Error getting client for {instance_name}: {e}")
-
-        # Search in parallel
-        tasks = []
-        for instance_name, client in clients.items():
-            spaces = await self._get_spaces_to_search(
-                instance_name=instance_name,
-                user_preferences=user_preferences
-            )
-
-            task = self._search_single_instance(
-                client=client,
-                instance_name=instance_name,
-                query=query,
-                space_keys=spaces,
-                max_results=max_results_per_instance,
-                user_id=user_id,  # For per-user rate limiting
-                db=db
-            )
-            tasks.append(task)
-
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-
-        # Flatten and filter errors
-        all_results = []
-        for result in results:
-            if isinstance(result, Exception):
-                print(f"Search error: {result}")
+                logger.warning(f"Could not get client for {instance_name}: {e}")
                 continue
-            all_results.extend(result)
 
-        return all_results
+            # Search with each query variation
+            for search_query in queries_to_run:
+                # Build optimized CQL
+                cql = self.cql_builder.build_query(
+                    user_query=search_query,
+                    spaces=spaces,
+                    boost_recent=boost_recent,
+                    max_age_days=max_age_days
+                )
+
+                logger.info(f"CQL Query: {cql}")
+
+                # Execute search
+                try:
+                    # Check rate limit
+                    from app.utils.rate_limit import check_rate_limit
+                    await check_rate_limit(
+                        db=self.db,
+                        instance_name=instance_name,
+                        user_id=user_id,
+                        action="search"
+                    )
+
+                    # Execute CQL search
+                    results = client.cql(
+                        cql=cql,
+                        limit=max_results,
+                        expand="body.storage,version,space"
+                    )
+
+                    # Process results
+                    for result in results.get('results', []):
+                        content = result.get('content', {})
+                        all_results.append({
+                            'instance': instance_name,
+                            'page_id': content.get('id'),
+                            'title': content.get('title'),
+                            'space_key': content.get('space', {}).get('key'),
+                            'space_name': content.get('space', {}).get('name'),
+                            'excerpt': result.get('excerpt', ''),
+                            'url': self._build_page_url(instance_name, content.get('id')),
+                            'content': content.get('body', {}).get('storage', {}).get('value', ''),
+                            'last_modified': content.get('version', {}).get('when'),
+                            'cql_score': result.get('score', 0),  # CQL relevance score if available
+                            'query_used': search_query  # Track which query found this
+                        })
+
+                except Exception as e:
+                    logger.error(f"Search error for {instance_name}: {e}")
+                    continue
+
+        # Deduplicate results (same page found by multiple queries)
+        unique_results = self._deduplicate_results(all_results)
+
+        # Sort by relevance
+        sorted_results = self._sort_by_relevance(unique_results, query)
+
+        return sorted_results[:max_results]
+
+    def _deduplicate_results(
+        self,
+        results: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """
+        Remove duplicate pages, keeping highest scoring version.
+        """
+
+        seen_pages = {}
+
+        for result in results:
+            page_key = f"{result['instance']}:{result['page_id']}"
+
+            if page_key not in seen_pages:
+                seen_pages[page_key] = result
+            else:
+                # Keep one with higher CQL score
+                existing_score = seen_pages[page_key].get('cql_score', 0)
+                new_score = result.get('cql_score', 0)
+
+                if new_score > existing_score:
+                    seen_pages[page_key] = result
+
+        return list(seen_pages.values())
+
+    def _sort_by_relevance(
+        self,
+        results: List[Dict[str, Any]],
+        original_query: str
+    ) -> List[Dict[str, Any]]:
+        """
+        Sort results by combined relevance score.
+
+        Factors:
+        1. CQL score (if available)
+        2. Title keyword matches
+        3. Recency
+        """
+
+        query_keywords = set(
+            re.findall(r'\b\w+\b', original_query.lower())
+        )
+
+        for result in results:
+            # Title match score
+            title_words = set(re.findall(r'\b\w+\b', result['title'].lower()))
+            title_match = len(query_keywords & title_words) / len(query_keywords) if query_keywords else 0
+
+            # Recency score (0-1, linear decay over 365 days)
+            if result.get('last_modified'):
+                try:
+                    modified = datetime.fromisoformat(result['last_modified'].replace('Z', '+00:00'))
+                    age_days = (datetime.now(modified.tzinfo) - modified).days
+                    recency = max(0, 1 - (age_days / 365))
+                except:
+                    recency = 0.5
+            else:
+                recency = 0.5
+
+            # Combined score
+            cql_score = result.get('cql_score', 0.5)
+
+            result['relevance_score'] = (
+                cql_score * 0.4 +
+                title_match * 0.4 +
+                recency * 0.2
+            )
+
+        # Sort by relevance
+        results.sort(key=lambda x: x['relevance_score'], reverse=True)
+
+        return results
+
+    def _build_page_url(self, instance_name: str, page_id: str) -> str:
+        """Build Confluence page URL"""
+        from app.config.confluence import load_confluence_instances
+
+        config = load_confluence_instances()[instance_name]
+        return f"{config.url}/pages/viewpage.action?pageId={page_id}"
 
     async def _get_instances_to_search(
         self,
@@ -742,71 +1252,724 @@ class ConfluenceSearchService:
 
         return None  # Search all spaces
 
-    async def _search_single_instance(
+    async def _expand_query(self, query: str) -> List[str]:
+        """
+        Expand query with synonyms and related terms.
+        Uses LLM for intelligent expansion.
+        """
+        # This would use the QueryExpander class
+        # For now, return original query only
+        return [query]
+```
+
+### 3.4 Advanced Context Builder
+
+```python
+# backend/rag/context_builder.py
+"""
+Advanced Context Building for Keyword-Based RAG
+
+Challenges in context building:
+1. LLM context window limits (typically 8k-128k tokens)
+2. Confluence pages can be very long (10k+ words)
+3. Not all content in a page is relevant to query
+4. Need to maintain source attribution for citations
+5. Balance between precision (exact matches) and recall (broader context)
+
+Solutions:
+1. Intelligent passage extraction based on keyword proximity
+2. Multi-level scoring (keyword density, position, freshness)
+3. Sliding window approach with overlap
+4. Token budget management
+5. Source tracking and citation support
+"""
+
+from typing import List, Dict, Any, Tuple, Optional
+import re
+from bs4 import BeautifulSoup
+from dataclasses import dataclass
+from collections import defaultdict
+
+@dataclass
+class Passage:
+    """Represents an extracted passage from a document"""
+    text: str
+    score: float
+    page_id: str
+    title: str
+    url: str
+    instance: str
+    space: str
+    start_position: int  # Character position in original document
+    end_position: int
+    keyword_matches: List[str]
+    snippet: str  # Short excerpt for preview
+
+@dataclass
+class ContextMetadata:
+    """Metadata about built context"""
+    total_tokens: int
+    sources_used: int
+    passages_extracted: int
+    coverage_score: float  # How well query keywords are covered
+    avg_passage_score: float
+
+class AdvancedContextBuilder:
+    """
+    Build optimal context from search results using multiple strategies.
+
+    Key Features:
+    1. Passage extraction with keyword proximity
+    2. Token budget management
+    3. Redundancy reduction
+    4. Source diversity (don't over-rely on one page)
+    5. Quality scoring
+    """
+
+    def __init__(
         self,
-        client: Confluence,
-        instance_name: str,
+        max_context_tokens: int = 8000,
+        min_passage_words: int = 100,
+        max_passage_words: int = 500,
+        passage_overlap_words: int = 50,
+        max_passages_per_page: int = 3,
+        diversity_threshold: float = 0.3  # Max % of context from one source
+    ):
+        self.max_context_tokens = max_context_tokens
+        self.min_passage_words = min_passage_words
+        self.max_passage_words = max_passage_words
+        self.passage_overlap = passage_overlap_words
+        self.max_passages_per_page = max_passages_per_page
+        self.diversity_threshold = diversity_threshold
+
+    def build_context(
+        self,
         query: str,
-        space_keys: Optional[List[str]],
-        max_results: int,
-        user_id: Optional[int] = None,
-        db: AsyncSession = None
-    ) -> List[Dict[str, Any]]:
-        """Search a single Confluence instance with CQL"""
+        search_results: List[Dict[str, Any]],
+        strategy: str = "balanced"  # "balanced", "precision", "recall"
+    ) -> Tuple[str, List[Dict], ContextMetadata]:
+        """
+        Build optimized context from search results.
 
-        from app.utils.rate_limit import check_rate_limit
-        from app.config.confluence import load_confluence_instances
+        Args:
+            query: User's query
+            search_results: Results from Confluence search
+            strategy: Context building strategy
+                - "balanced": Balance precision and recall
+                - "precision": Favor exact keyword matches, shorter context
+                - "recall": Include more context, broader matches
 
-        config = load_confluence_instances()[instance_name]
+        Returns:
+            (context_string, sources_list, metadata)
+        """
 
-        # Check rate limit
-        # If user_id exists: per-user rate limiting
-        # If no user_id: per-instance rate limiting (default spaces)
-        await check_rate_limit(
-            db=db,
-            instance_name=instance_name,
-            user_id=user_id,
-            action="search"
-        )
+        # Extract keywords from query
+        keywords = self._extract_keywords(query)
 
-        # Build CQL query
-        cql = f'text ~ "{query}"'
-        if space_keys:
-            space_cql = " OR ".join([f'space = "{sk}"' for sk in space_keys])
-            cql = f'({cql}) AND ({space_cql})'
+        # Extract passages from all results
+        all_passages = []
 
-        try:
-            # Execute search
-            results = client.cql(
-                cql=cql,
-                limit=max_results,
-                expand=["body.storage", "space"]
+        for result in search_results:
+            # Clean HTML content
+            clean_text = self._clean_html(result.get('content', ''))
+
+            # Extract relevant passages
+            passages = self._extract_passages(
+                text=clean_text,
+                keywords=keywords,
+                page_id=result['page_id'],
+                title=result['title'],
+                url=result['url'],
+                instance=result['instance'],
+                space=result['space_name'],
+                strategy=strategy
             )
 
-            # Process results
-            processed_results = []
-            for result in results.get("results", []):
-                content = result.get("content", {})
-                processed_results.append({
-                    "instance": instance_name,
-                    "instance_url": config.url,
-                    "page_id": content.get("id"),
-                    "title": content.get("title"),
-                    "space_key": content.get("space", {}).get("key"),
-                    "space_name": content.get("space", {}).get("name"),
-                    "excerpt": result.get("excerpt"),
-                    "url": f"{config.url}/pages/viewpage.action?pageId={content.get('id')}",
-                    "content": content.get("body", {}).get("storage", {}).get("value", "")[:10000]  # Limit content size
-                })
+            # Limit passages per page
+            all_passages.extend(passages[:self.max_passages_per_page])
 
-            return processed_results
+        # Score and rank passages
+        scored_passages = self._score_passages(all_passages, keywords, strategy)
 
-        except requests.exceptions.HTTPError as e:
-            if e.response.status_code == 429:
-                # Rate limited - let retry_with_backoff handle it
-                raise e
+        # Select best passages within token budget
+        selected_passages = self._select_passages_with_budget(
+            scored_passages,
+            self.max_context_tokens,
+            self.diversity_threshold
+        )
+
+        # Build final context
+        context_string = self._format_context(selected_passages)
+
+        # Build sources list
+        sources = self._build_sources_list(selected_passages)
+
+        # Calculate metadata
+        metadata = self._calculate_metadata(
+            selected_passages,
+            keywords,
+            context_string
+        )
+
+        return context_string, sources, metadata
+
+    def _extract_keywords(self, query: str) -> List[str]:
+        """
+        Extract meaningful keywords from query.
+        Same as CQL builder but returns list.
+        """
+        stop_words = {
+            'what', 'how', 'when', 'where', 'why', 'who', 'which',
+            'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at',
+            'to', 'for', 'of', 'with', 'by', 'from', 'is', 'are',
+            'was', 'were', 'be', 'been', 'being', 'have', 'has',
+            'had', 'do', 'does', 'did', 'can', 'could', 'should',
+            'would', 'may', 'might', 'must', 'shall', 'will'
+        }
+
+        # Extract words
+        words = re.findall(r'\b\w+\b', query.lower())
+
+        # Filter stop words and short words
+        keywords = [
+            w for w in words
+            if w not in stop_words and len(w) > 2
+        ]
+
+        return keywords
+
+    def _clean_html(self, html_content: str) -> str:
+        """Remove HTML tags and extract clean text"""
+
+        soup = BeautifulSoup(html_content, 'html.parser')
+
+        # Remove unwanted elements
+        for element in soup(['script', 'style', 'nav', 'footer', 'header']):
+            element.decompose()
+
+        # Extract text
+        text = soup.get_text(separator=' ')
+
+        # Clean whitespace
+        text = re.sub(r'\s+', ' ', text)
+        text = text.strip()
+
+        return text
+
+    def _extract_passages(
+        self,
+        text: str,
+        keywords: List[str],
+        page_id: str,
+        title: str,
+        url: str,
+        instance: str,
+        space: str,
+        strategy: str
+    ) -> List[Passage]:
+        """
+        Extract relevant passages from document text.
+
+        Uses sliding window approach:
+        1. Split text into sentences
+        2. Create windows of N words
+        3. Score each window by keyword relevance
+        4. Extract top-scoring windows
+        """
+
+        # Split into sentences
+        sentences = self._split_sentences(text)
+
+        if not sentences:
+            return []
+
+        # Create sliding windows
+        windows = []
+        current_window = []
+        current_words = 0
+        current_start_pos = 0
+
+        for i, sentence in enumerate(sentences):
+            sentence_words = sentence.split()
+            word_count = len(sentence_words)
+
+            # Calculate position in original text
+            if i == 0:
+                sentence_start = 0
             else:
-                raise e
+                sentence_start = text.find(sentence, current_start_pos)
+
+            # Check if window is full
+            if current_words + word_count > self.max_passage_words:
+                if current_window:
+                    # Save current window
+                    window_text = ' '.join(current_window)
+                    window_start = current_start_pos
+                    window_end = sentence_start - 1
+
+                    # Score this window
+                    score, matches = self._score_window(
+                        window_text,
+                        keywords,
+                        strategy
+                    )
+
+                    # Create snippet (first 150 chars)
+                    snippet = window_text[:150] + "..." if len(window_text) > 150 else window_text
+
+                    windows.append({
+                        'text': window_text,
+                        'score': score,
+                        'matches': matches,
+                        'start_pos': window_start,
+                        'end_pos': window_end,
+                        'snippet': snippet
+                    })
+
+                # Start new window with overlap
+                # Keep last N words for continuity
+                overlap_sentences = self._get_overlap_sentences(
+                    current_window,
+                    self.passage_overlap
+                )
+
+                current_window = overlap_sentences + [sentence]
+                current_words = sum(len(s.split()) for s in current_window)
+                current_start_pos = sentence_start
+            else:
+                current_window.append(sentence)
+                current_words += word_count
+                if not current_window or len(current_window) == 1:
+                    current_start_pos = sentence_start
+
+        # Add final window
+        if current_window:
+            window_text = ' '.join(current_window)
+            score, matches = self._score_window(window_text, keywords, strategy)
+            snippet = window_text[:150] + "..." if len(window_text) > 150 else window_text
+
+            windows.append({
+                'text': window_text,
+                'score': score,
+                'matches': matches,
+                'start_pos': current_start_pos,
+                'end_pos': len(text),
+                'snippet': snippet
+            })
+
+        # Convert to Passage objects
+        passages = []
+        for window in windows:
+            # Skip windows that are too short
+            if len(window['text'].split()) < self.min_passage_words:
+                continue
+
+            passages.append(Passage(
+                text=window['text'],
+                score=window['score'],
+                page_id=page_id,
+                title=title,
+                url=url,
+                instance=instance,
+                space=space,
+                start_position=window['start_pos'],
+                end_position=window['end_pos'],
+                keyword_matches=window['matches'],
+                snippet=window['snippet']
+            ))
+
+        return passages
+
+    def _score_window(
+        self,
+        text: str,
+        keywords: List[str],
+        strategy: str
+    ) -> Tuple[float, List[str]]:
+        """
+        Score a text window by keyword relevance.
+
+        Scoring components:
+        1. Keyword coverage (% of query keywords present)
+        2. Keyword density (frequency relative to text length)
+        3. Keyword proximity (how close keywords are to each other)
+        4. Position bias (earlier content often more relevant)
+
+        Returns:
+            (score, matched_keywords)
+        """
+
+        text_lower = text.lower()
+        words = text_lower.split()
+
+        if not words:
+            return 0.0, []
+
+        # Find which keywords are present
+        matches = []
+        keyword_positions = defaultdict(list)
+
+        for i, word in enumerate(words):
+            for keyword in keywords:
+                # Check for exact match or partial match
+                if keyword in word or word in keyword:
+                    if keyword not in matches:
+                        matches.append(keyword)
+                    keyword_positions[keyword].append(i)
+
+        # 1. Keyword Coverage
+        coverage = len(matches) / len(keywords) if keywords else 0
+
+        # 2. Keyword Density
+        total_keyword_occurrences = sum(len(positions) for positions in keyword_positions.values())
+        density = total_keyword_occurrences / len(words) if words else 0
+
+        # 3. Keyword Proximity
+        proximity_score = 0.0
+        if len(matches) > 1:
+            # Calculate average distance between keyword occurrences
+            all_positions = []
+            for positions in keyword_positions.values():
+                all_positions.extend(positions)
+            all_positions.sort()
+
+            if len(all_positions) > 1:
+                distances = [
+                    all_positions[i+1] - all_positions[i]
+                    for i in range(len(all_positions) - 1)
+                ]
+                avg_distance = sum(distances) / len(distances)
+                # Closer = better (inverse relationship)
+                proximity_score = 1.0 / (1.0 + avg_distance / 10)
+
+        # Strategy-based weighting
+        if strategy == "precision":
+            # Favor exact matches and high density
+            score = (
+                coverage * 0.6 +
+                density * 0.3 +
+                proximity_score * 0.1
+            )
+        elif strategy == "recall":
+            # Favor coverage over density
+            score = (
+                coverage * 0.5 +
+                density * 0.2 +
+                proximity_score * 0.3
+            )
+        else:  # balanced
+            score = (
+                coverage * 0.5 +
+                density * 0.3 +
+                proximity_score * 0.2
+            )
+
+        return score, matches
+
+    def _score_passages(
+        self,
+        passages: List[Passage],
+        keywords: List[str],
+        strategy: str
+    ) -> List[Passage]:
+        """
+        Re-score passages with additional context-level factors.
+
+        Additional factors:
+        - Title match bonus
+        - Instance/space priority (if configured)
+        - Diversity bonus (different pages preferred)
+        """
+
+        for passage in passages:
+            # Base score already calculated
+            base_score = passage.score
+
+            # Title match bonus
+            title_words = set(passage.title.lower().split())
+            keyword_set = set(keywords)
+            title_matches = len(title_words & keyword_set)
+            title_bonus = (title_matches / len(keywords)) * 0.2 if keywords else 0
+
+            # Final score
+            passage.score = min(base_score + title_bonus, 1.0)
+
+        # Sort by score
+        passages.sort(key=lambda p: p.score, reverse=True)
+
+        return passages
+
+    def _select_passages_with_budget(
+        self,
+        passages: List[Passage],
+        token_budget: int,
+        diversity_threshold: float
+    ) -> List[Passage]:
+        """
+        Select best passages while:
+        1. Staying within token budget
+        2. Maintaining source diversity
+        3. Avoiding redundancy
+        """
+
+        selected = []
+        tokens_used = 0
+        source_tokens = defaultdict(int)  # Track tokens per source
+
+        for passage in passages:
+            # Estimate tokens (rough: 1 token ≈ 0.75 words)
+            passage_tokens = int(len(passage.text.split()) * 0.75)
+
+            # Check token budget
+            if tokens_used + passage_tokens > token_budget:
+                continue
+
+            # Check diversity (don't over-rely on one source)
+            source_key = f"{passage.instance}:{passage.page_id}"
+            source_ratio = (source_tokens[source_key] + passage_tokens) / token_budget
+
+            if source_ratio > diversity_threshold and len(selected) > 0:
+                # Skip this passage to maintain diversity
+                continue
+
+            # Check for redundancy with already selected passages
+            if self._is_redundant(passage, selected):
+                continue
+
+            # Add passage
+            selected.append(passage)
+            tokens_used += passage_tokens
+            source_tokens[source_key] += passage_tokens
+
+        return selected
+
+    def _is_redundant(
+        self,
+        passage: Passage,
+        selected: List[Passage],
+        similarity_threshold: float = 0.8
+    ) -> bool:
+        """
+        Check if passage is too similar to already selected passages.
+        Uses simple word overlap ratio.
+        """
+
+        if not selected:
+            return False
+
+        passage_words = set(passage.text.lower().split())
+
+        for selected_passage in selected:
+            selected_words = set(selected_passage.text.lower().split())
+
+            # Calculate Jaccard similarity
+            intersection = len(passage_words & selected_words)
+            union = len(passage_words | selected_words)
+
+            similarity = intersection / union if union > 0 else 0
+
+            if similarity > similarity_threshold:
+                return True
+
+        return False
+
+    def _format_context(self, passages: List[Passage]) -> str:
+        """
+        Format selected passages into final context string.
+
+        Format:
+        [Source 1: Title - Space]
+        Passage text...
+        [URL: ...]
+        ---
+        [Source 2: Title - Space]
+        ...
+        """
+
+        context_parts = []
+
+        for i, passage in enumerate(passages, 1):
+            part = f"""[Source {i}: {passage.title} - {passage.space}]
+{passage.text}
+[URL: {passage.url}]"""
+
+            context_parts.append(part)
+
+        return "\n\n---\n\n".join(context_parts)
+
+    def _build_sources_list(self, passages: List[Passage]) -> List[Dict]:
+        """Build deduplicated sources list with passage info"""
+
+        sources_dict = {}
+
+        for passage in passages:
+            source_key = f"{passage.instance}:{passage.page_id}"
+
+            if source_key not in sources_dict:
+                sources_dict[source_key] = {
+                    'title': passage.title,
+                    'url': passage.url,
+                    'space': passage.space,
+                    'instance': passage.instance,
+                    'page_id': passage.page_id,
+                    'passages': []
+                }
+
+            # Add passage info
+            sources_dict[source_key]['passages'].append({
+                'snippet': passage.snippet,
+                'score': passage.score,
+                'keywords': passage.keyword_matches
+            })
+
+        return list(sources_dict.values())
+
+    def _calculate_metadata(
+        self,
+        passages: List[Passage],
+        keywords: List[str],
+        context_string: str
+    ) -> ContextMetadata:
+        """Calculate metadata about built context"""
+
+        # Count tokens (rough estimate)
+        total_tokens = int(len(context_string.split()) * 0.75)
+
+        # Count unique sources
+        unique_sources = len(set(f"{p.instance}:{p.page_id}" for p in passages))
+
+        # Calculate coverage (which keywords appear in selected passages)
+        covered_keywords = set()
+        for passage in passages:
+            covered_keywords.update(passage.keyword_matches)
+
+        coverage_score = len(covered_keywords) / len(keywords) if keywords else 0
+
+        # Average passage score
+        avg_score = sum(p.score for p in passages) / len(passages) if passages else 0
+
+        return ContextMetadata(
+            total_tokens=total_tokens,
+            sources_used=unique_sources,
+            passages_extracted=len(passages),
+            coverage_score=coverage_score,
+            avg_passage_score=avg_score
+        )
+
+    def _split_sentences(self, text: str) -> List[str]:
+        """
+        Split text into sentences.
+
+        Simple implementation - for production consider:
+        - spaCy for better sentence boundary detection
+        - NLTK's sentence tokenizer
+        - Language-specific rules
+        """
+
+        # Split on common sentence boundaries
+        sentences = re.split(r'(?<=[.!?])\s+', text)
+
+        # Filter very short sentences (likely not real sentences)
+        sentences = [s.strip() for s in sentences if len(s.strip()) > 15]
+
+        return sentences
+
+    def _get_overlap_sentences(
+        self,
+        sentences: List[str],
+        target_words: int
+    ) -> List[str]:
+        """Get last N sentences that fit within target word count"""
+
+        overlap = []
+        word_count = 0
+
+        for sentence in reversed(sentences):
+            sentence_words = len(sentence.split())
+
+            if word_count + sentence_words <= target_words:
+                overlap.insert(0, sentence)
+                word_count += sentence_words
+            else:
+                break
+
+        return overlap
+```
+
+### 3.5 Query Expansion (Optional Enhancement)
+
+```python
+# backend/rag/query_expansion.py
+"""
+Query expansion to improve recall for keyword-based search.
+Uses LLM to generate synonyms and related terms.
+"""
+
+from typing import List, Dict
+from app.llm.client import LLMClient
+
+class QueryExpander:
+    """
+    Expand user queries with synonyms and related terms.
+    Improves recall for keyword-based search.
+    """
+
+    def __init__(self, llm_client: LLMClient):
+        self.llm_client = llm_client
+        self.expansion_cache = {}  # Simple in-memory cache
+
+    async def expand_query(
+        self,
+        query: str,
+        max_expansions: int = 3
+    ) -> List[str]:
+        """
+        Generate expanded queries using LLM.
+
+        Returns original query + expanded versions.
+        """
+
+        # Check cache first
+        cache_key = query.lower()
+        if cache_key in self.expansion_cache:
+            return self.expansion_cache[cache_key]
+
+        prompt = f"""Given this search query, generate {max_expansions} alternative versions using synonyms and related technical terms.
+
+Original query: {query}
+
+Rules:
+- Keep same intent
+- Use technical synonyms (e.g., "configure" → "set up", "initialize")
+- Expand acronyms if present
+- Make queries more specific, not more general
+
+Return only alternative queries, one per line."""
+
+        try:
+            # Use non-streaming for faster response
+            response = await self.llm_client.generate_response(
+                query=prompt,
+                context="",
+                stream=False,
+                max_tokens=150
+            )
+
+            # Parse response
+            expansions_text = response.choices[0].message.content
+            expansions = [e.strip() for e in expansions_text.split('\n') if e.strip()]
+
+            # Add original query
+            all_queries = [query] + expansions[:max_expansions]
+
+            # Cache result
+            self.expansion_cache[cache_key] = all_queries
+
+            return all_queries
+
+        except Exception as e:
+            # Fallback to original query on error
+            return [query]
 ```
 
 ### 3.3 429 Rate Limit Handling
@@ -2288,14 +3451,16 @@ stringData:
 |--------|----------|--------------|
 | 1. Foundation | 1 week | Config system, project structure, database models (including rate_limit_counters, cost_tracking), encryption |
 | 2. Authentication | 1 week | JWT auth, OAuth2 flow, token storage, SSO login |
-| 3. Confluence Integration | 1 week | Multi-instance client, CQL search, preferences, PostgreSQL rate limiting |
+| 3. Confluence Integration | 1 week | Multi-instance client, advanced CQL builder, enhanced search service, intelligent context builder, query expansion, PostgreSQL rate limiting |
 | 4. User Preferences | 1 week | Allowlist/blocklist, preference endpoints, React UI |
 | 5. LLM & Cost Control | 1 week | LLM client, PostgreSQL cost tracker, cleanup jobs |
-| 6. Chat API | 1 week | Streaming chat, context building, error handling |
+| 6. Chat API | 1 week | Streaming chat, advanced context building, error handling, result reranking |
 | 7. Admin Endpoints | 1 week | User management, cost reports, config management |
 | 8. React Frontend | 1 week | Chat UI, instance selector, admin dashboard |
 | 9. K8s Deployment | 1 week | Dockerfiles, manifests (no Redis), HPA, monitoring |
-| **Total** | **9 weeks** | **Production-ready system with PostgreSQL-only caching** |
+| 10. Testing & QA | 1 week | Unit tests, integration tests, test coverage, debugging tools |
+| 11. Monitoring & Observability | 0.5 week | Structured logging, metrics collection, performance monitoring, alerting |
+| **Total** | **10.5 weeks** | **Production-ready system with PostgreSQL-only caching and advanced RAG capabilities** |
 
 ---
 
@@ -2437,6 +3602,841 @@ If PostgreSQL caching proves insufficient, consider:
 - Health checks and resource limits
 - PostgreSQL-only persistence (no Redis)
 - Background cleanup jobs for cache maintenance
+
+---
+
+## Phase 10: Testing & Quality Assurance (Week 5)
+
+### 10.1 Unit Tests
+
+```python
+# tests/test_cql_builder.py
+"""
+Test suite for CQL query builder.
+"""
+
+import pytest
+from app.confluence.cql_builder import AdvancedCQLBuilder, SearchField, CQLFilter, SearchOperator
+
+class TestCQLBuilder:
+    """Test CQL query construction"""
+
+    def setup_method(self):
+        self.builder = AdvancedCQLBuilder()
+
+    def test_simple_query(self):
+        """Test basic query building"""
+        cql = self.builder.build_query(
+            user_query="deployment guide",
+            spaces=["DEV"]
+        )
+
+        # Should search in title OR text
+        assert "title ~" in cql or "text ~" in cql
+        assert 'space = "DEV"' in cql
+        assert "type = page" in cql
+
+    def test_phrase_detection(self):
+        """Test quoted phrase handling"""
+        cql = self.builder.build_query(
+            user_query='"OAuth2 authentication"',
+            spaces=["DOC"]
+        )
+
+        # Should preserve phrase
+        assert 'OAuth2 authentication' in cql
+
+    def test_multi_space_filter(self):
+        """Test multiple space filtering"""
+        cql = self.builder.build_query(
+            user_query="kubernetes",
+            spaces=["DEV", "OPS", "DOC"]
+        )
+
+        # Should have OR between spaces
+        assert 'space = "DEV"' in cql
+        assert 'space = "OPS"' in cql
+        assert " OR " in cql
+
+    def test_date_filter(self):
+        """Test date range filtering"""
+        from datetime import datetime, timedelta
+
+        start_date = datetime.now() - timedelta(days=30)
+
+        cql = self.builder.build_query(
+            user_query="api changes",
+            max_age_days=30
+        )
+
+        assert "lastModified >=" in cql
+
+    def test_stop_word_removal(self):
+        """Test that stop words are filtered"""
+        cql = self.builder.build_query(
+            user_query="how to configure the API"
+        )
+
+        # "how", "to", "the" should be removed or optional
+        # "configure" and "API" should be present
+        assert "configure" in cql.lower()
+        assert "api" in cql.lower()
+
+    def test_technical_keyword_preservation(self):
+        """Test that technical terms are preserved"""
+        cql = self.builder.build_query(
+            user_query="REST API OAuth2 JWT"
+        )
+
+        # Technical terms should all be present
+        assert "rest" in cql.lower() or "REST" in cql
+        assert "oauth" in cql.lower() or "OAuth" in cql
+        assert "jwt" in cql.lower() or "JWT" in cql
+
+
+# tests/test_context_builder.py
+"""
+Test suite for context building.
+"""
+
+import pytest
+from app.rag.context_builder import AdvancedContextBuilder
+
+class TestContextBuilder:
+    """Test context building logic"""
+
+    def setup_method(self):
+        self.builder = AdvancedContextBuilder(
+            max_context_tokens=1000,
+            min_passage_words=50,
+            max_passage_words=200
+        )
+
+    def test_keyword_extraction(self):
+        """Test keyword extraction from query"""
+        keywords = self.builder._extract_keywords(
+            "How to configure OAuth2 authentication in Confluence?"
+        )
+
+        # Should extract meaningful terms
+        assert "configure" in keywords or "oauth2" in keywords
+        assert "authentication" in keywords or "confluence" in keywords
+
+        # Should filter stop words
+        assert "how" not in keywords
+        assert "to" not in keywords
+        assert "in" not in keywords
+
+    def test_passage_extraction(self):
+        """Test passage extraction from long text"""
+
+        # Mock search result
+        long_text = """
+        Introduction to OAuth2 authentication in Confluence.
+        OAuth2 is a protocol that allows applications to authenticate users.
+        To configure OAuth2, you need to set up client credentials.
+        The configuration involves several steps.
+        First, create an application in your identity provider.
+        Second, configure OAuth2 settings in Confluence.
+        Third, test authentication flow to ensure it works.
+        Additional configuration may be needed for SSO.
+        """ * 10  # Make it long
+
+        search_result = {
+            'page_id': '123',
+            'title': 'OAuth2 Guide',
+            'url': 'http://example.com/page',
+            'instance': 'cloud1',
+            'space_name': 'DEV',
+            'content': long_text
+        }
+
+        context, sources, metadata = self.builder.build_context(
+            query="How to configure OAuth2?",
+            search_results=[search_result],
+            strategy="balanced"
+        )
+
+        # Should extract relevant passages
+        assert context
+        assert "oauth2" in context.lower()
+        assert "configure" in context.lower()
+
+        # Should respect token budget
+        assert metadata.total_tokens <= self.builder.max_context_tokens
+
+        # Should have source attribution
+        assert len(sources) > 0
+        assert sources[0]['title'] == 'OAuth2 Guide'
+
+    def test_diversity_enforcement(self):
+        """Test that context doesn't over-rely on one source"""
+
+        # Multiple results from same source
+        results = []
+        for i in range(10):
+            results.append({
+                'page_id': 'same-page',
+                'title': 'Guide',
+                'url': 'http://example.com',
+                'instance': 'cloud1',
+                'space_name': 'DEV',
+                'content': f'Section {i}: deployment kubernetes docker container pod ' * 50
+            })
+
+        context, sources, metadata = self.builder.build_context(
+            query="kubernetes deployment",
+            search_results=results,
+            strategy="balanced"
+        )
+
+        # Should limit passages from single source
+        # (diversity_threshold = 0.3, so max 30% from one source)
+        # Hard to test exactly, but should have used fewer than all 10 results
+        assert metadata.passages_extracted < 10
+
+    def test_redundancy_detection(self):
+        """Test that duplicate passages are filtered"""
+
+        # Same content repeated
+        duplicate_content = "Deploy Kubernetes applications using Docker containers" * 20
+
+        results = [
+            {
+                'page_id': f'page-{i}',
+                'title': f'Guide {i}',
+                'url': f'http://example.com/{i}',
+                'instance': 'cloud1',
+                'space_name': 'DEV',
+                'content': duplicate_content
+            }
+            for i in range(5)
+        ]
+
+        context, sources, metadata = self.builder.build_context(
+            query="kubernetes docker",
+            search_results=results,
+            strategy="balanced"
+        )
+
+        # Should deduplicate
+        # Exact behavior depends on threshold, but should use < 5 sources
+        assert metadata.sources_used < len(results)
+
+
+# tests/test_rate_limiter.py
+"""
+Test suite for rate limiting.
+"""
+
+import pytest
+from app.llm.rate_limiter import PostgresRateLimiter
+from unittest.mock import AsyncMock
+
+class TestRateLimiter:
+    """Test PostgreSQL rate limiter"""
+
+    def setup_method(self):
+        self.db = AsyncMock()
+        self.limiter = PostgresRateLimiter(self.db)
+
+    @pytest.mark.asyncio
+    async def test_rate_limit_enforcement(self):
+        """Test that rate limit is enforced"""
+        # Mock db responses
+        # Test that exceeding limit raises exception
+        pass
+
+    @pytest.mark.asyncio
+    async def test_advisory_lock_atomicity(self):
+        """Test that advisory locks prevent race conditions"""
+        # Simulate concurrent requests
+        # Verify atomicity
+        pass
+
+    @pytest.mark.asyncio
+    async def test_counter_cleanup(self):
+        """Test that old counters are cleaned up"""
+        # Test cleanup job
+        pass
+```
+
+### 10.2 Integration Tests
+
+```python
+# tests/integration/test_full_rag_flow.py
+"""
+Integration test for complete RAG flow.
+"""
+
+import pytest
+from httpx import AsyncClient
+from app.main import app
+
+@pytest.mark.asyncio
+async def test_full_chat_flow(test_client, auth_token):
+    """Test complete chat flow from query to response"""
+
+    async with AsyncClient(app=app, base_url="http://test") as client:
+        response = await client.post(
+            "/api/chat",
+            json={
+                "query": "How to configure OAuth2 authentication?"
+            },
+            headers={"Authorization": f"Bearer {auth_token}"}
+        )
+
+        assert response.status_code == 200
+
+        # Collect streaming response
+        full_response = ""
+        sources_received = False
+        metadata_received = False
+
+        async for line in response.aiter_lines():
+            if line.startswith("data: "):
+                data = json.loads(line[6:])
+
+                if data['type'] == 'content':
+                    full_response += data['data']
+                elif data['type'] == 'sources':
+                    sources_received = True
+                    assert len(data['data']) > 0
+                elif data['type'] == 'metadata':
+                    metadata_received = True
+                    assert 'sources_used' in data['data']
+
+        # Verify complete response
+        assert len(full_response) > 0
+        assert sources_received
+        assert metadata_received
+
+
+@pytest.mark.asyncio
+async def test_multi_instance_search(test_client, auth_token):
+    """Test search across multiple Confluence instances"""
+
+    async with AsyncClient(app=app, base_url="http://test") as client:
+        response = await client.post(
+            "/api/chat",
+            json={
+                "query": "deployment guide"
+            },
+            headers={"Authorization": f"Bearer {auth_token}"}
+        )
+
+        assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_cost_tracking(test_client, auth_token):
+    """Test that costs are tracked correctly"""
+
+    # Make a request
+    # Verify cost was recorded
+    pass
+```
+
+### 10.3 Testing & Debugging Tools
+
+```python
+# backend/utils/rag_debugger.py
+"""
+Debugging utilities for RAG pipeline.
+"""
+
+from typing import Dict, Any, List
+import json
+from datetime import datetime
+
+class RAGDebugger:
+    """
+    Debug RAG pipeline by logging intermediate results.
+    Useful for understanding why certain results were/weren't selected.
+    """
+
+    def __init__(self, output_file: str = None):
+        self.output_file = output_file
+        self.debug_data = {
+            'timestamp': datetime.now().isoformat(),
+            'steps': []
+        }
+
+    def log_step(
+        self,
+        step_name: str,
+        data: Dict[str, Any]
+    ):
+        """Log a step in RAG pipeline"""
+        self.debug_data['steps'].append({
+            'step': step_name,
+            'timestamp': datetime.now().isoformat(),
+            'data': data
+        })
+
+    def log_cql_query(self, query: str, cql: str):
+        """Log CQL query construction"""
+        self.log_step('cql_construction', {
+            'user_query': query,
+            'cql_query': cql
+        })
+
+    def log_search_results(self, results: List[Dict]):
+        """Log search results"""
+        self.log_step('search_results', {
+            'count': len(results),
+            'results': [
+                {
+                    'title': r['title'],
+                    'instance': r['instance'],
+                    'space': r['space_name'],
+                    'score': r.get('relevance_score', 0)
+                }
+                for r in results[:10]  # Top 10 only
+            ]
+        })
+
+    def log_passages(self, passages: List[Any]):
+        """Log extracted passages"""
+        self.log_step('passage_extraction', {
+            'count': len(passages),
+            'passages': [
+                {
+                    'title': p.title,
+                    'score': p.score,
+                    'snippet': p.snippet,
+                    'keywords': p.keyword_matches
+                }
+                for p in passages[:5]  # Top 5
+            ]
+        })
+
+    def log_context_metadata(self, metadata: Any):
+        """Log context building metadata"""
+        self.log_step('context_building', {
+            'tokens': metadata.total_tokens,
+            'sources': metadata.sources_used,
+            'passages': metadata.passages_extracted,
+            'coverage': metadata.coverage_score,
+            'avg_quality': metadata.avg_passage_score
+        })
+
+    def save(self):
+        """Save debug data to file"""
+        if self.output_file:
+            with open(self.output_file, 'w') as f:
+                json.dump(self.debug_data, f, indent=2)
+
+    def print_summary(self):
+        """Print summary to console"""
+        print("\n=== RAG Pipeline Debug Summary ===")
+        for step in self.debug_data['steps']:
+            print(f"\n{step['step']}:")
+            print(json.dumps(step['data'], indent=2))
+
+
+# Usage in chat endpoint
+"""
+# Add at the start of chat endpoint
+debugger = RAGDebugger(output_file=f'debug/chat_{user_id}_{timestamp}.json')
+
+# Log each step
+debugger.log_cql_query(query, cql)
+debugger.log_search_results(search_results)
+debugger.log_passages(all_passages)
+debugger.log_context_metadata(metadata)
+
+# Save at the end
+debugger.save()
+"""
+```
+
+---
+
+## Phase 11: Monitoring & Observability (Week 5)
+
+### 11.1 Structured Logging
+
+```python
+# backend/utils/logger.py
+"""
+Structured logging configuration for observability.
+"""
+
+import logging
+import json
+from datetime import datetime
+from typing import Any, Dict
+
+class StructuredLogger:
+    """
+    Structured logger with JSON output for easier parsing.
+    """
+
+    def __init__(self, name: str):
+        self.logger = logging.getLogger(name)
+        self.logger.setLevel(logging.INFO)
+
+    def _format_log(
+        self,
+        level: str,
+        message: str,
+        **kwargs
+    ) -> str:
+        """Format log entry as JSON"""
+
+        log_entry = {
+            'timestamp': datetime.utcnow().isoformat(),
+            'level': level,
+            'logger': self.logger.name,
+            'message': message,
+            **kwargs
+        }
+
+        return json.dumps(log_entry)
+
+    def info(self, message: str, **kwargs):
+        """Info level log"""
+        self.logger.info(self._format_log('INFO', message, **kwargs))
+
+    def warning(self, message: str, **kwargs):
+        """Warning level log"""
+        self.logger.warning(self._format_log('WARN', message, **kwargs))
+
+    def error(self, message: str, **kwargs):
+        """Error level log"""
+        self.logger.error(self._format_log('ERROR', message, **kwargs))
+
+    def debug(self, message: str, **kwargs):
+        """Debug level log"""
+        self.logger.debug(self._format_log('DEBUG', message, **kwargs))
+
+
+# Usage
+# from app.utils.logger import StructuredLogger
+# logger = StructuredLogger(__name__)
+# logger.info("Search completed", results_count=len(results), query=query)
+```
+
+### 11.2 Metrics Collection
+
+```python
+# backend/utils/metrics.py
+"""
+Metrics collection for monitoring.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Dict, List, Optional
+
+@dataclass
+class PerformanceMetrics:
+    """Performance metrics for monitoring"""
+
+    request_id: str
+    user_id: int
+    timestamp: datetime
+
+    # Search metrics
+    cql_query_time_ms: float
+    search_results_count: int
+
+    # Context building metrics
+    context_build_time_ms: float
+    context_tokens: int
+    passages_extracted: int
+    context_coverage_score: float
+
+    # LLM metrics
+    llm_generation_time_ms: float
+    input_tokens: int
+    output_tokens: int
+    total_cost: float
+
+    # Errors
+    errors: List[str]
+
+class MetricsCollector:
+    """Collect and aggregate metrics"""
+
+    def __init__(self):
+        self.metrics_buffer: List[PerformanceMetrics] = []
+
+    def record_search(self, request_id: str, query_time_ms: float, results_count: int):
+        """Record search metrics"""
+        pass
+
+    def record_context_building(self, request_id: str, build_time_ms: float, metadata):
+        """Record context building metrics"""
+        pass
+
+    def record_llm_generation(self, request_id: str, gen_time_ms: float, input_tokens: int, output_tokens: int):
+        """Record LLM generation metrics"""
+        pass
+
+    def record_error(self, request_id: str, error: str):
+        """Record error metrics"""
+        pass
+
+    def get_summary(self, minutes: int = 5) -> Dict:
+        """Get summary of recent metrics"""
+        pass
+```
+
+### 11.3 Performance Optimization
+
+#### Search Result Caching
+
+```python
+# backend/utils/search_cache.py
+"""
+Cache CQL search results to reduce Confluence API calls.
+Use PostgreSQL for consistency with your architecture.
+"""
+
+from typing import Optional, List, Dict
+import json
+import hashlib
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+class SearchResultCache:
+    """
+    Cache CQL search results to reduce Confluence API calls.
+    Use PostgreSQL for consistency with your architecture.
+    """
+
+    def __init__(self, db: AsyncSession, ttl_minutes: int = 30):
+        self.db = db
+        self.ttl_minutes = ttl_minutes
+
+    async def get_cached_results(
+        self,
+        cache_key: str
+    ) -> Optional[List[Dict]]:
+        """Get cached search results if not expired"""
+
+        result = await self.db.execute(
+            text("""
+                SELECT results, created_at
+                FROM search_cache
+                WHERE cache_key = :key
+                AND created_at > NOW() - INTERVAL ':ttl minutes'
+            """),
+            {"key": cache_key, "ttl": self.ttl_minutes}
+        )
+
+        row = result.fetchone()
+        if row:
+            return json.loads(row[0])
+
+        return None
+
+    async def cache_results(
+        self,
+        cache_key: str,
+        results: List[Dict]
+    ):
+        """Cache search results"""
+
+        await self.db.execute(
+            text("""
+                INSERT INTO search_cache (cache_key, results)
+                VALUES (:key, :results)
+                ON CONFLICT (cache_key)
+                DO UPDATE SET
+                    results = EXCLUDED.results,
+                    created_at = NOW()
+            """),
+            {"key": cache_key, "results": json.dumps(results)}
+        )
+
+        await self.db.commit()
+
+    @staticmethod
+    def generate_cache_key(
+        query: str,
+        instance: str,
+        spaces: List[str],
+        user_id: int
+    ) -> str:
+        """Generate deterministic cache key"""
+
+        key_data = f"{query}:{instance}:{','.join(sorted(spaces))}:{user_id}"
+        return hashlib.sha256(key_data.encode()).hexdigest()
+```
+
+#### Batch Confluence API Calls
+
+```python
+# In EnhancedConfluenceSearchService
+async def get_multiple_pages_batch(
+    self,
+    instance_name: str,
+    page_ids: List[str]
+) -> List[Dict]:
+    """Fetch multiple pages in one API call"""
+
+    client = self.get_client(instance_name)
+
+    # CQL query to fetch multiple pages
+    page_ids_str = ','.join(page_ids)
+    cql = f'id in ({page_ids_str})'
+
+    results = client.cql(
+        cql=cql,
+        expand='body.storage,version,space',
+        limit=len(page_ids)
+    )
+
+    return results.get('results', [])
+```
+
+---
+
+## Database Schema Clarifications
+
+### No Vector Embeddings
+
+This application uses **keyword-based RAG** without vector embeddings. The following decisions simplify the architecture:
+
+**Removed Tables:**
+- `document_chunks` - Not needed for keyword search
+- `embeddings` - Not using vector database
+
+**Rationale:**
+- Confluence CQL provides good relevance for keyword searches
+- Simplifies deployment (no separate vector database)
+- Reduces infrastructure costs
+- Faster development timeline
+- Sufficient for typical documentation queries
+
+### Additional Tables (Optional but Recommended)
+
+```sql
+-- Track Confluence page metadata for cache invalidation
+CREATE TABLE page_metadata (
+    id SERIAL PRIMARY KEY,
+    instance_name VARCHAR(100) NOT NULL,
+    page_id VARCHAR(100) NOT NULL,
+    title VARCHAR(500),
+    space_key VARCHAR(100),
+    version INTEGER,
+    last_modified TIMESTAMP,
+    last_synced TIMESTAMP DEFAULT NOW(),
+
+    UNIQUE(instance_name, page_id)
+);
+
+CREATE INDEX idx_page_metadata_modified
+ON page_metadata (instance_name, last_modified);
+
+-- Search result cache
+CREATE TABLE search_cache (
+    id SERIAL PRIMARY KEY,
+    cache_key VARCHAR(64) UNIQUE NOT NULL,
+    results JSONB NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE INDEX idx_search_cache_key ON search_cache (cache_key);
+CREATE INDEX idx_search_cache_created ON search_cache (created_at);
+```
+
+---
+
+## Security Considerations
+
+### 1. CQL Injection Prevention
+
+```python
+# Validate CQL input
+def validate_cql_input(query: str, spaces: List[str]) -> bool:
+    """Validate input to prevent CQL injection"""
+
+    # Check for dangerous patterns
+    dangerous_patterns = [
+        r'--;',  # SQL-style comment injection
+        r'/\*',  # Comment termination
+        r'OR\s+1\s*=\s*1',  # Always-true injection
+    ]
+
+    for pattern in dangerous_patterns:
+        if re.search(pattern, query, re.IGNORECASE):
+            return False
+
+    # Validate space keys
+    for space in spaces:
+        if not re.match(r'^[A-Z0-9_]+$', space):
+            return False
+
+    return True
+```
+
+### 2. Prompt Injection Protection
+
+```python
+# Sanitize user input before passing to LLM
+def sanitize_user_query(query: str) -> str:
+    """Remove potential prompt injection attempts"""
+
+    # Remove system prompts
+    system_patterns = [
+        r'(?i)(ignore|override|forget)\s+(previous|above|instructions)',
+        r'(?i)(system|assistant|ai):\s*',
+        r'<\|>',
+    ]
+
+    for pattern in system_patterns:
+        query = re.sub(pattern, '', query, flags=re.IGNORECASE)
+
+    return query[:500]  # Limit query length
+```
+
+### 3. Input Validation
+
+```python
+from pydantic import BaseModel, Field, validator
+
+class ChatRequest(BaseModel):
+    """Validated chat request model"""
+
+    query: str = Field(..., min_length=3, max_length=500)
+    max_results: int = Field(default=10, ge=1, le=50)
+
+    @validator('query')
+    def validate_query(cls, v):
+        # Remove any HTML/XML tags
+        if re.search(r'<[^>]+>', v):
+            raise ValueError('Invalid characters in query')
+
+        # Remove potential prompt injection
+        return sanitize_user_query(v)
+```
+
+### 4. Rate Limiting
+
+```python
+# Enhanced rate limiting with user-level blocking
+class EnhancedRateLimiter(PostgresRateLimiter):
+    """Enhanced rate limiter with abuse detection"""
+
+    async def check_abuse(self, user_id: int) -> bool:
+        """Check if user is abusing the system"""
+
+        # Count failed requests
+        # Check for patterns
+        # Block if abusive
+        pass
+
+    async def block_user(self, user_id: int, duration_minutes: int = 60):
+        """Temporarily block abusive user"""
+
+        # Set user blocked flag
+        # Log abuse
+        pass
+```
 
 ---
 
