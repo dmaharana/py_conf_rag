@@ -1,0 +1,497 @@
+
+## 🎯 Critical Issues (Without Vector Search)
+
+### 1. **Context Building Strategy Needs Refinement**
+
+**Current approach** (from `chat.py`):
+```python
+# Takes first 5000 characters of each result
+content_text = content["content"][:5000]
+```
+
+**Problems**:
+- Arbitrary cutoff might miss relevant sections
+- No intelligent extraction of relevant passages
+- Could exceed LLM context window with many results
+
+**Better Approach**:### 2. **CQL Query Optimization**
+
+Your plan shows basic CQL usage, but Confluence's CQL is quite powerful. You're missing optimization opportunities:
+
+```python
+# backend/confluence/search.py - IMPROVED
+
+class ConfluenceSearchService:
+    """Enhanced CQL search with better query construction"""
+
+    def _build_optimized_cql(
+        self,
+        query: str,
+        space_keys: List[str] = None,
+        filters: Dict[str, Any] = None
+    ) -> str:
+        """
+        Build optimized CQL query with Confluence best practices.
+
+        CQL Tips:
+        1. Use specific field searches (title, text) for better relevance
+        2. Combine with AND/OR for precision
+        3. Use type filters to exclude unwanted content
+        4. Add date filters for freshness
+        """
+
+        # Extract important terms vs. less important
+        important_terms, optional_terms = self._categorize_terms(query)
+
+        # Build query parts
+        query_parts = []
+
+        # Must-have terms (in title OR text)
+        if important_terms:
+            # Search in title (higher relevance) OR text
+            title_search = " AND ".join([f'title ~ "{term}"' for term in important_terms])
+            text_search = " AND ".join([f'text ~ "{term}"' for term in important_terms])
+            query_parts.append(f'({title_search} OR {text_search})')
+
+        # Optional terms (boost relevance but not required)
+        if optional_terms:
+            optional_search = " OR ".join([f'text ~ "{term}"' for term in optional_terms])
+            query_parts.append(f'({optional_search})')
+
+        # Space filter
+        if space_keys:
+            space_filter = " OR ".join([f'space = "{sk}"' for sk in space_keys])
+            query_parts.append(f'({space_filter})')
+
+        # Type filter (exclude attachments, comments, etc.)
+        query_parts.append('type = page')
+
+        # Additional filters
+        if filters:
+            if 'created_after' in filters:
+                query_parts.append(f'created >= "{filters["created_after"]}"')
+
+            if 'modified_after' in filters:
+                query_parts.append(f'lastModified >= "{filters["modified_after"]}"')
+
+            if 'exclude_archived' in filters and filters['exclude_archived']:
+                query_parts.append('space.type = "global"')
+
+        # Combine with AND
+        cql = " AND ".join(query_parts)
+
+        return cql
+
+    def _categorize_terms(self, query: str) -> tuple[List[str], List[str]]:
+        """
+        Separate important terms from optional terms.
+
+        Important: Named entities, technical terms, specific nouns
+        Optional: Common words, adjectives, adverbs
+        """
+        from collections import Counter
+
+        # Extract all terms
+        terms = re.findall(r'\b\w+\b', query.lower())
+
+        # Common words to make optional
+        common_words = {
+            'how', 'what', 'can', 'does', 'configure',
+            'setup', 'use', 'create', 'make', 'get'
+        }
+
+        important = []
+        optional = []
+
+        for term in terms:
+            if len(term) <= 2:
+                continue  # Skip very short words
+
+            if term in common_words:
+                optional.append(term)
+            else:
+                # Likely specific term (product name, technical term, etc.)
+                important.append(term)
+
+        return important, optional
+```
+
+### 3. **Missing Query Expansion**
+
+Without embeddings, you lose semantic understanding. **Query expansion** can help:
+
+```python
+# backend/rag/query_expansion.py
+
+class QueryExpander:
+    """
+    Expand user queries with synonyms and related terms.
+    Improves recall for keyword-based search.
+    """
+
+    def __init__(self, llm_client):
+        self.llm_client = llm_client
+        self.synonym_cache = {}  # Simple in-memory cache
+
+    async def expand_query(
+        self,
+        query: str,
+        max_expansions: int = 3
+    ) -> List[str]:
+        """
+        Generate expanded queries using LLM.
+
+        Returns original query + expanded versions.
+        """
+
+        # Check cache first
+        cache_key = query.lower()
+        if cache_key in self.synonym_cache:
+            return self.synonym_cache[cache_key]
+
+        prompt = f"""Given this search query, generate {max_expansions} alternative versions using synonyms and related technical terms.
+
+Original query: {query}
+
+Rules:
+- Keep the same intent
+- Use technical synonyms (e.g., "configure" → "set up", "initialize")
+- Expand acronyms if present
+- Make queries more specific, not more general
+
+Return only the alternative queries, one per line."""
+
+        response = await self.llm_client.chat.completions.create(
+            model="gpt-4",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,  # Lower temperature for consistency
+            max_tokens=150
+        )
+
+        expansions_text = response.choices[0].message.content
+        expansions = [e.strip() for e in expansions_text.split('\n') if e.strip()]
+
+        # Add original query
+        all_queries = [query] + expansions[:max_expansions]
+
+        # Cache result
+        self.synonym_cache[cache_key] = all_queries
+
+        return all_queries
+
+
+# Use in search service
+async def search_with_expansion(
+    self,
+    query: str,
+    use_expansion: bool = True,
+    **kwargs
+) -> List[Dict[str, Any]]:
+    """Search with optional query expansion"""
+
+    if use_expansion:
+        expander = QueryExpander(self.llm_client)
+        expanded_queries = await expander.expand_query(query)
+
+        all_results = []
+        for exp_query in expanded_queries:
+            results = await self.search_with_preferences(
+                query=exp_query,
+                **kwargs
+            )
+            all_results.extend(results)
+
+        # Deduplicate by page_id
+        seen = set()
+        unique_results = []
+        for r in all_results:
+            key = f"{r['instance']}:{r['page_id']}"
+            if key not in seen:
+                seen.add(key)
+                unique_results.append(r)
+
+        return unique_results
+    else:
+        return await self.search_with_preferences(query=query, **kwargs)
+```
+
+---
+
+## 📝 Other Issues from Original Review Still Apply
+
+These are **independent of vector search**:
+
+### 1. **Rate Limiting Race Condition** ✅ Still Critical
+The advisory lock approach has a gap. Use the atomic UPSERT I showed earlier.
+
+### 2. **Security Issues** ✅ Still Critical
+- Input validation for CQL injection
+- Prompt injection protection
+- Audit logging
+
+### 3. **Error Handling** ✅ Important
+- Circuit breaker for Confluence outages
+- Better exception hierarchy
+- Structured logging
+
+### 4. **Missing Observability** ✅ Important
+- Request tracing
+- Metrics collection
+- Performance monitoring
+
+### 5. **Data Sync Strategy** ✅ Important
+Still need to handle:
+- Stale Confluence content
+- Deleted pages
+- Updated pages
+
+```python
+# Simpler sync without embeddings
+async def sync_page_metadata(
+    self,
+    instance_name: str,
+    page_id: str
+):
+    """
+    Just track page metadata for cache invalidation.
+    No embedding generation needed.
+    """
+
+    client = self.confluence.get_client(instance_name)
+    page = client.get_page_by_id(page_id, expand='version')
+
+    # Store or update metadata
+    await self.db.execute(
+        text("""
+            INSERT INTO page_metadata
+            (instance_name, page_id, version, last_modified)
+            VALUES (:instance, :page_id, :version, :modified)
+            ON CONFLICT (instance_name, page_id)
+            DO UPDATE SET
+                version = EXCLUDED.version,
+                last_modified = EXCLUDED.last_modified
+        """),
+        {
+            "instance": instance_name,
+            "page_id": page_id,
+            "version": page['version']['number'],
+            "modified": page['version']['when']
+        }
+    )
+```
+
+---
+
+## 🎯 Simplified Database Schema
+
+Since you're not using embeddings, **remove** `DocumentChunk` table from the plan.
+
+**Keep**:
+- `users` ✅
+- `confluence_tokens` ✅
+- `user_preferences` ✅
+- `config_logs` ✅
+- `rate_limit_counters` ✅
+- `cost_tracking` ✅
+
+**Add** (optional but recommended):
+```sql
+-- Track Confluence page metadata for cache invalidation
+CREATE TABLE page_metadata (
+    id SERIAL PRIMARY KEY,
+    instance_name VARCHAR(100) NOT NULL,
+    page_id VARCHAR(100) NOT NULL,
+    title VARCHAR(500),
+    space_key VARCHAR(100),
+    version INTEGER,
+    last_modified TIMESTAMP,
+    last_synced TIMESTAMP DEFAULT NOW(),
+
+    UNIQUE(instance_name, page_id)
+);
+
+CREATE INDEX idx_page_metadata_modified
+ON page_metadata (instance_name, last_modified);
+```
+
+---
+
+## 🚀 Performance Optimization for Keyword RAG
+
+### 1. **Cache CQL Results**
+
+```python
+# backend/utils/search_cache.py
+
+class SearchResultCache:
+    """
+    Cache CQL search results to reduce Confluence API calls.
+    Use PostgreSQL for consistency with your architecture.
+    """
+
+    def __init__(self, db: AsyncSession, ttl_minutes: int = 30):
+        self.db = db
+        self.ttl_minutes = ttl_minutes
+
+    async def get_cached_results(
+        self,
+        cache_key: str
+    ) -> Optional[List[Dict]]:
+        """Get cached search results if not expired"""
+
+        result = await self.db.execute(
+            text("""
+                SELECT results, created_at
+                FROM search_cache
+                WHERE cache_key = :key
+                AND created_at > NOW() - INTERVAL ':ttl minutes'
+            """),
+            {"key": cache_key, "ttl": self.ttl_minutes}
+        )
+
+        row = result.fetchone()
+        if row:
+            return json.loads(row[0])
+
+        return None
+
+    async def cache_results(
+        self,
+        cache_key: str,
+        results: List[Dict]
+    ):
+        """Cache search results"""
+
+        await self.db.execute(
+            text("""
+                INSERT INTO search_cache (cache_key, results)
+                VALUES (:key, :results)
+                ON CONFLICT (cache_key)
+                DO UPDATE SET
+                    results = EXCLUDED.results,
+                    created_at = NOW()
+            """),
+            {"key": cache_key, "results": json.dumps(results)}
+        )
+
+        await self.db.commit()
+
+    @staticmethod
+    def generate_cache_key(
+        query: str,
+        instance: str,
+        spaces: List[str],
+        user_id: int
+    ) -> str:
+        """Generate deterministic cache key"""
+        import hashlib
+
+        key_data = f"{query}:{instance}:{','.join(sorted(spaces))}:{user_id}"
+        return hashlib.sha256(key_data.encode()).hexdigest()
+```
+
+### 2. **Batch Confluence API Calls**
+
+```python
+# Instead of fetching page content one-by-one
+# Use Confluence's batch API where available
+
+async def get_multiple_pages_batch(
+    self,
+    instance_name: str,
+    page_ids: List[str]
+) -> List[Dict]:
+    """Fetch multiple pages in one API call"""
+
+    client = self.get_client(instance_name)
+
+    # CQL query to fetch multiple pages
+    page_ids_str = ','.join(page_ids)
+    cql = f'id in ({page_ids_str})'
+
+    results = client.cql(
+        cql=cql,
+        expand='body.storage,version,space',
+        limit=len(page_ids)
+    )
+
+    return results.get('results', [])
+```
+
+---
+### CQL Optimization 🎯
+
+1. **Intelligent Query Analysis**
+   - Extract important terms vs. optional terms
+   - Preserve technical keywords
+   - Remove stop words strategically
+   - Detect and preserve phrases
+
+2. **Field-Specific Searches**
+   - Use `title ~ "term"` for high-relevance matches
+   - Use `text ~ "term"` for broader matches
+   - Combine with OR for flexibility
+
+3. **Smart Filtering**
+   - Always filter `type = page` to exclude attachments
+   - Use date filters for freshness
+   - Support multi-space queries efficiently
+
+4. **Wildcard Usage**
+   - Use `term*` for partial matches (helps with plurals, tenses)
+   - Balance precision vs. recall based on query
+
+### Context Building 🏗️
+
+1. **Passage Extraction**
+   - Sliding window approach with overlap
+   - Score by keyword density, proximity, coverage
+   - Respect min/max passage sizes
+
+2. **Quality Scoring**
+   - Multiple factors: keyword coverage, density, proximity
+   - Title match bonus
+   - Strategy-based weighting (precision/recall/balanced)
+
+3. **Token Budget Management**
+   - Stay within LLM context limits
+   - Enforce source diversity (avoid over-reliance)
+   - Remove redundant passages
+
+4. **Source Attribution**
+   - Track passage origins
+   - Build deduplicated sources list
+   - Support citation in LLM response
+
+### Testing & Debugging 🧪
+
+1. **Unit Tests**
+   - Test CQL builder with various query types
+   - Test passage extraction logic
+   - Test scoring algorithms
+
+2. **Integration Tests**
+   - Test full RAG flow end-to-end
+   - Verify streaming works correctly
+   - Check cost tracking
+
+3. **Debugging Tools**
+   - Log intermediate results
+   - Save debug output for analysis
+   - Monitor quality metrics (coverage, avg_score)
+
+### Performance Tips ⚡
+
+1. **Caching**
+   - Cache CQL search results (30-min TTL)
+   - Cache extracted passages
+   - Cache keyword expansions
+
+2. **Batch Operations**
+   - Fetch multiple pages in one API call
+   - Use CQL's `id IN (...)` for bulk queries
+
+3. **Monitoring**
+   - Track average context quality scores
+   - Monitor token usage
+   - Alert on low coverage scores
