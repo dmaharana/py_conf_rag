@@ -28,8 +28,8 @@ This document provides a comprehensive implementation plan for building a RAG (R
 │  - Chat UI with streaming                                   │
 │  - Cost visibility (user/admin)                              │
 └────────────────────┬────────────────────────────────────────────┘
-                     │
-                     ▼
+                      │
+                      ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                   FastAPI Backend                          │
 │  ├─ Authentication Layer                                   │
@@ -43,28 +43,30 @@ This document provides a comprehensive implementation plan for building a RAG (R
 │  ├─ User Preferences                                      │
 │  │  ├─ Allowlist (include instances/spaces)               │
 │  │  └─ Blocklist (exclude instances/spaces)               │
-│  ├─ Rate Limiting                                        │
+│  ├─ Rate Limiting (PostgreSQL)                          │
 │  │  ├─ Per-instance (default spaces)                     │
 │  │  ├─ Per-user (SSO authenticated)                     │
 │  │  └─ 429 handling with backoff                        │
-│  ├─ Cost Tracking                                        │
-│  │  ├─ Per-user costs in Redis                            │
+│  ├─ Cost Tracking (PostgreSQL)                          │
+│  │  ├─ Per-user costs in PostgreSQL                      │
 │  │  └─ Configurable limits in .env                        │
 │  └─ Admin Endpoints                                      │
 │     ├─ Manage LLM settings                                 │
 │     ├─ Manage Confluence instances                          │
 │     ├─ User management                                    │
 │     └─ Cost reports (all users)                            │
-└──────────────┬──────────────────────┬─────────────────────┘
-               │                      │
-               ▼                      ▼
-┌────────────────────┐    ┌──────────────────┐
-│  PostgreSQL       │    │     Redis        │
-│  ├─ Users        │    │  ├─ Costs        │
-│  ├─ SSO Tokens   │    │  ├─ Rate limits  │
-│  ├─ Preferences  │    │  └─ Cache        │
-│  └─ Config      │    └──────────────────┘
-└────────────────────┘
+└──────────────┬──────────────────────────────────────────────────┘
+               │
+               ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  PostgreSQL (Single Database)                                  │
+│  ├─ Users                                                     │
+│  ├─ SSO Tokens                                                │
+│  ├─ Preferences                                               │
+│  ├─ Config Logs                                               │
+│  ├─ Rate Limit Counters (UNLOGGED - fast, acceptable loss)  │
+│  └─ Cost Tracking (regular table - durable)                 │
+└─────────────────────────────────────────────────────────────────┘
                │
                ▼
 ┌────────────────────┐    ┌──────────────────┐
@@ -86,12 +88,50 @@ This document provides a comprehensive implementation plan for building a RAG (R
 |-----------|-----------|------------|
 | Framework | FastAPI | Async, auto-docs, WebSocket support |
 | Confluence API | atlassian-python-api | Python library for Confluence |
-| Database | PostgreSQL + SQLAlchemy | Robust, scalable |
-| Cache | Redis | Rate limiting, cost tracking |
+| Database | PostgreSQL + SQLAlchemy | Robust, scalable, single database for all data |
+| Cache | PostgreSQL Tables | Simplifies architecture, reduces components |
+| Rate Limiting | PostgreSQL + Advisory Locks | Single database, sufficient for low user count |
+| Cost Tracking | PostgreSQL Tables | Durable, ACID compliant for financial data |
 | LLM | OpenAI SDK | Compatible with any OpenAI-style API |
 | Authentication | JWT + OAuth2 | Standard, secure |
 | Encryption | cryptography (Fernet) | Secure token storage |
-| Rate Limiting | Redis + Token Bucket | Distributed, efficient |
+| Cleanup Jobs | APScheduler | Background job scheduling for cache maintenance |
+
+### Python Dependencies
+
+```python
+# backend/requirements.txt
+
+# Core Framework
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+
+# Database
+sqlalchemy>=2.0.0
+asyncpg>=0.29.0
+alembic>=1.13.0
+
+# Authentication
+python-jose[cryptography]>=3.3.0
+passlib[bcrypt]>=1.7.4
+python-multipart>=0.0.6
+
+# Confluence
+atlassian-python-api>=3.41.0
+
+# LLM
+openai>=1.10.0
+httpx>=0.26.0
+
+# Utilities
+python-dateutil>=2.8.2
+apscheduler>=3.10.0
+
+# NOTE: Redis is NOT required - using PostgreSQL for all caching
+# redis>=5.0.0  <-- REMOVED
+```
 
 ### Frontend (React/TypeScript)
 
@@ -126,9 +166,10 @@ DATABASE_URL=postgresql://user:password@postgres:5432/confluence_rag
 DATABASE_POOL_SIZE=20
 DATABASE_MAX_OVERFLOW=40
 
-# === Redis ===
-REDIS_URL=redis://redis:6379/0
-REDIS_MAX_CONNECTIONS=50
+# === Cache (PostgreSQL-based) ===
+CACHE_CLEANUP_INTERVAL_MINUTES=10
+COST_DATA_RETENTION_DAYS=90
+RATE_LIMIT_COUNTER_RETENTION_MINUTES=5
 
 # === Confluence Instances (comma-separated names) ===
 CONFLUENCE_INSTANCES=cloud1,dc1,cloud2
@@ -574,10 +615,12 @@ import asyncio
 from app.confluence.client import MultiInstanceConfluenceClient
 from app.db.models import UserPreference
 from app.utils.retry import retry_with_backoff
+from sqlalchemy.ext.asyncio import AsyncSession
 
 class ConfluenceSearchService:
-    def __init__(self):
+    def __init__(self, db: AsyncSession = None):
         self.client_manager = MultiInstanceConfluenceClient()
+        self.db = db
 
     @retry_with_backoff(max_retries=5, base_delay=1000)
     async def search_with_preferences(
@@ -586,9 +629,14 @@ class ConfluenceSearchService:
         user_id: Optional[int] = None,
         user_preferences: Optional[UserPreference] = None,
         user_tokens: Optional[Dict[str, Any]] = None,
-        max_results_per_instance: int = 10
+        max_results_per_instance: int = 10,
+        db: AsyncSession = None
     ) -> List[Dict[str, Any]]:
         """Search Confluence based on user preferences"""
+
+        # Use instance db if not provided
+        if db is None:
+            db = self.db
 
         # Determine which instances to search
         instances_to_search = await self._get_instances_to_search(
@@ -622,7 +670,8 @@ class ConfluenceSearchService:
                 query=query,
                 space_keys=spaces,
                 max_results=max_results_per_instance,
-                user_id=user_id  # For per-user rate limiting
+                user_id=user_id,  # For per-user rate limiting
+                db=db
             )
             tasks.append(task)
 
@@ -700,7 +749,8 @@ class ConfluenceSearchService:
         query: str,
         space_keys: Optional[List[str]],
         max_results: int,
-        user_id: Optional[int] = None
+        user_id: Optional[int] = None,
+        db: AsyncSession = None
     ) -> List[Dict[str, Any]]:
         """Search a single Confluence instance with CQL"""
 
@@ -713,6 +763,7 @@ class ConfluenceSearchService:
         # If user_id exists: per-user rate limiting
         # If no user_id: per-instance rate limiting (default spaces)
         await check_rate_limit(
+            db=db,
             instance_name=instance_name,
             user_id=user_id,
             action="search"
@@ -808,92 +859,237 @@ def retry_with_backoff(
 
 ## Phase 4: Rate Limiting System (Week 2-3)
 
-### 4.1 Rate Limiting Implementation
+### 4.1 Database Schema for Rate Limiting
+
+```sql
+-- Rate Limit Counters Table (UNLOGGED for performance, acceptable data loss)
+CREATE UNLOGGED TABLE rate_limit_counters (
+    id SERIAL PRIMARY KEY,
+    counter_key VARCHAR(255) UNIQUE NOT NULL,
+    time_window TIMESTAMP NOT NULL,
+    request_count INTEGER DEFAULT 0,
+    token_count INTEGER DEFAULT 0,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE INDEX idx_rate_limit_key_window ON rate_limit_counters (counter_key, time_window);
+
+-- Cleanup old entries (5 minute retention)
+-- This will be called by a background job
+DELETE FROM rate_limit_counters
+WHERE time_window < NOW() - INTERVAL '5 minutes';
+```
+
+### 4.2 PostgreSQL Rate Limiter Implementation
 
 ```python
 # backend/llm/rate_limiter.py
-import redis
-import time
+from datetime import datetime, timedelta
 from typing import Optional
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.config.settings import settings
+from app.exceptions.custom import RateLimitExceeded
 
-class RedisRateLimiter:
-    def __init__(self):
-        self.redis_client = redis.from_url(settings.REDIS_URL)
+class PostgresRateLimiter:
+    def __init__(self, db: AsyncSession):
+        self.db = db
 
     async def check_and_consume(
         self,
         instance_name: str,
         user_id: Optional[int],
-        action: str = "search"
+        action: str = "search",
+        tokens: int = 0
     ) -> bool:
         """
-        Check and consume rate limit
+        Check and consume rate limit using PostgreSQL
 
-        For default spaces: rate limit per instance
-        For SSO users: rate limit per user
+        Uses advisory locks for atomicity to prevent race conditions
         """
 
-        current_time = time.time()
-
+        # Determine limits based on context
         if user_id:
             # Per-user rate limiting (SSO authenticated)
-            key = f"rate_limit:user:{user_id}:{action}"
+            key = f"user:{user_id}:{action}"
             limit_requests = settings.RATE_LIMIT_USER_REQUESTS_PER_MINUTE
             limit_tokens = settings.RATE_LIMIT_USER_TOKENS_PER_MINUTE
         else:
             # Per-instance rate limiting (default spaces)
-            key = f"rate_limit:instance:{instance_name}:{action}"
+            key = f"instance:{instance_name}:{action}"
             limit_requests = settings.RATE_LIMIT_DEFAULT_INSTANCES_REQUESTS_PER_MINUTE
             limit_tokens = settings.RATE_LIMIT_DEFAULT_INSTANCES_TOKENS_PER_MINUTE
 
-        minute_key = f"{key}:{int(current_time / 60)}"
+        # Calculate current time window (1-minute buckets)
+        current_time = datetime.utcnow()
+        time_window = current_time.replace(second=0, microsecond=0)
 
-        # Get current counts
-        pipe = self.redis_client.pipeline()
-        pipe.hget(minute_key, "requests")
-        pipe.hget(minute_key, "tokens")
-        requests, tokens = pipe.execute()
+        # Use PostgreSQL advisory lock for atomicity
+        lock_id = hash(key + str(time_window.timestamp())) % 2147483647
 
-        request_count = int(requests or 0)
-        token_count = int(tokens or 0)
+        try:
+            # Acquire advisory lock
+            await self.db.execute(text(f"SELECT pg_advisory_lock({lock_id})"))
 
-        # Check limits
-        if request_count >= limit_requests:
-            return False, f"Request rate limit exceeded for {key}"
+            # Try to get existing counter
+            result = await self.db.execute(
+                text("""
+                    SELECT request_count, token_count
+                    FROM rate_limit_counters
+                    WHERE counter_key = :key AND time_window = :time_window
+                """),
+                {"key": key, "time_window": time_window}
+            )
+            row = result.fetchone()
 
-        if token_count >= limit_tokens:
-            return False, f"Token rate limit exceeded for {key}"
+            if row:
+                request_count, token_count = row
+            else:
+                request_count, token_count = 0, 0
 
-        # Increment counters
-        self.redis_client.hincrby(minute_key, "requests", 1)
-        self.redis_client.expire(minute_key, 120)  # 2 minutes TTL
+            # Check limits
+            if request_count >= limit_requests:
+                await self.db.execute(text(f"SELECT pg_advisory_unlock({lock_id})"))
+                raise RateLimitExceeded(
+                    detail=f"Request rate limit exceeded: {request_count}/{limit_requests} requests/min"
+                )
 
-        return True, None
+            if token_count + tokens > limit_tokens:
+                await self.db.execute(text(f"SELECT pg_advisory_unlock({lock_id})"))
+                raise RateLimitExceeded(
+                    detail=f"Token rate limit exceeded: {token_count + tokens}/{limit_tokens} tokens/min"
+                )
+
+            # Increment counter using UPSERT
+            if row:
+                await self.db.execute(
+                    text("""
+                        UPDATE rate_limit_counters
+                        SET request_count = request_count + 1,
+                            token_count = token_count + :tokens,
+                            updated_at = NOW()
+                        WHERE counter_key = :key AND time_window = :time_window
+                    """),
+                    {"key": key, "time_window": time_window, "tokens": tokens}
+                )
+            else:
+                await self.db.execute(
+                    text("""
+                        INSERT INTO rate_limit_counters
+                        (counter_key, time_window, request_count, token_count)
+                        VALUES (:key, :time_window, 1, :tokens)
+                    """),
+                    {"key": key, "time_window": time_window, "tokens": tokens}
+                )
+
+            await self.db.commit()
+
+            return True
+
+        finally:
+            # Always release the lock
+            await self.db.execute(text(f"SELECT pg_advisory_unlock({lock_id})"))
 
 async def check_rate_limit(
+    db: AsyncSession,
     instance_name: str,
     user_id: Optional[int],
-    action: str = "search"
+    action: str = "search",
+    tokens: int = 0
 ):
     """Helper function to check rate limit"""
-    limiter = RedisRateLimiter()
-    allowed, message = await limiter.check_and_consume(
+    limiter = PostgresRateLimiter(db)
+    await limiter.check_and_consume(
         instance_name=instance_name,
         user_id=user_id,
-        action=action
+        action=action,
+        tokens=tokens
     )
+```
 
-    if not allowed:
-        from app.exceptions.custom import RateLimitExceeded
-        raise RateLimitExceeded(detail=message)
+### 4.3 Background Cleanup Job
+
+```python
+# backend/utils/cache_cleanup.py
+import asyncio
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+from datetime import timedelta
+
+class CacheCleanupJob:
+    """Background job to clean up expired cache entries"""
+
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    async def cleanup_rate_limit_counters(self):
+        """Delete rate limit counters older than 5 minutes"""
+        await self.db.execute(
+            text("""
+                DELETE FROM rate_limit_counters
+                WHERE time_window < NOW() - INTERVAL '5 minutes'
+            """)
+        )
+        await self.db.commit()
+        print("Cleaned up old rate limit counters")
+
+    async def run_scheduled_cleanup(self):
+        """Main scheduler function"""
+        while True:
+            try:
+                # Run every 10 minutes
+                await self.cleanup_rate_limit_counters()
+                await asyncio.sleep(600)  # 10 minutes
+
+            except Exception as e:
+                print(f"Error in cleanup job: {e}")
+                await asyncio.sleep(60)  # Retry after 1 minute
 ```
 
 ---
 
 ## Phase 5: LLM Integration with Cost Control (Week 3)
 
-### 5.1 LLM Client
+### 5.1 Database Schema for Cost Tracking
+
+```sql
+-- Cost Tracking Table (regular table - ACID compliant for financial data)
+CREATE TABLE cost_tracking (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER,                              -- NULL for global aggregate
+    date DATE NOT NULL,
+    month VARCHAR(7) NOT NULL,                    -- Format: "2025-01"
+    total_cost DECIMAL(10,4) DEFAULT 0,
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE(user_id, date)
+);
+
+CREATE INDEX idx_cost_user_date ON cost_tracking (user_id, date);
+CREATE INDEX idx_cost_month ON cost_tracking (month);
+CREATE INDEX idx_cost_global_date ON cost_tracking (date) WHERE user_id IS NULL;
+
+-- Materialized View for Monthly Summaries (optional optimization)
+CREATE MATERIALIZED VIEW monthly_cost_summary AS
+SELECT
+    month,
+    SUM(total_cost) as total_cost,
+    SUM(input_tokens) as input_tokens,
+    SUM(output_tokens) as output_tokens,
+    COUNT(DISTINCT user_id) as active_users
+FROM cost_tracking
+GROUP BY month;
+
+CREATE UNIQUE INDEX idx_monthly_cost_month ON monthly_cost_summary (month);
+
+-- Refresh schedule: Run this query periodically (e.g., hourly)
+-- REFRESH MATERIALIZED VIEW CONCURRENTLY monthly_cost_summary;
+```
+
+### 5.2 LLM Client
 
 ```python
 # backend/llm/client.py
@@ -944,19 +1140,19 @@ Please provide a clear answer based on the context above. If information is not 
         return response
 ```
 
-### 5.2 Cost Tracker
+### 5.3 PostgreSQL Cost Tracker
 
 ```python
 # backend/llm/cost_tracker.py
-import redis
-import json
-from datetime import datetime, date
-from typing import Dict, Optional
+from datetime import datetime, date, timedelta
+from typing import Dict, Any
+from sqlalchemy import text, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.config.settings import settings
 
-class CostTracker:
-    def __init__(self):
-        self.redis_client = redis.from_url(settings.REDIS_URL)
+class PostgresCostTracker:
+    def __init__(self, db: AsyncSession):
+        self.db = db
         self.daily_limit = settings.LLM_COST_LIMIT_DAILY
         self.monthly_limit = settings.LLM_COST_LIMIT_MONTHLY
 
@@ -974,60 +1170,107 @@ class CostTracker:
         output_cost = (output_tokens / 1000) * settings.LLM_COST_PER_1K_OUTPUT_TOKENS
         total_cost = input_cost + output_cost
 
-        # Store in Redis
-        today = date.today().isoformat()
-        month_key = f"cost:{date.today().strftime('%Y-%m')}"
-        daily_key = f"cost:{today}"
-        user_daily_key = f"user_cost:{user_id}:{today}"
+        today = date.today()
+        month_key = today.strftime('%Y-%m')
 
-        # Increment counters
-        pipe = self.redis_client.pipeline()
+        # Track per-user costs (UPSERT)
+        await self.db.execute(
+            text("""
+                INSERT INTO cost_tracking
+                (user_id, date, month, total_cost, input_tokens, output_tokens)
+                VALUES (:user_id, :date, :month, :cost, :input_tokens, :output_tokens)
+                ON CONFLICT (user_id, date)
+                DO UPDATE SET
+                    total_cost = cost_tracking.total_cost + EXCLUDED.total_cost,
+                    input_tokens = cost_tracking.input_tokens + EXCLUDED.input_tokens,
+                    output_tokens = cost_tracking.output_tokens + EXCLUDED.output_tokens,
+                    updated_at = NOW()
+            """),
+            {
+                "user_id": user_id,
+                "date": today,
+                "month": month_key,
+                "cost": total_cost,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens
+            }
+        )
 
-        # Global costs
-        pipe.hincrbyfloat(month_key, "total", total_cost)
-        pipe.hincrbyfloat(month_key, "input_tokens", input_tokens)
-        pipe.hincrbyfloat(month_key, "output_tokens", output_tokens)
+        # Track global costs (user_id = NULL)
+        await self.db.execute(
+            text("""
+                INSERT INTO cost_tracking
+                (user_id, date, month, total_cost, input_tokens, output_tokens)
+                VALUES (NULL, :date, :month, :cost, :input_tokens, :output_tokens)
+                ON CONFLICT (user_id, date)
+                DO UPDATE SET
+                    total_cost = cost_tracking.total_cost + EXCLUDED.total_cost,
+                    input_tokens = cost_tracking.input_tokens + EXCLUDED.input_tokens,
+                    output_tokens = cost_tracking.output_tokens + EXCLUDED.output_tokens,
+                    updated_at = NOW()
+            """),
+            {
+                "date": today,
+                "month": month_key,
+                "cost": total_cost,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens
+            }
+        )
 
-        pipe.hincrbyfloat(daily_key, "total", total_cost)
-
-        # Per-user costs
-        pipe.hincrbyfloat(user_daily_key, "total", total_cost)
-        pipe.hincrbyfloat(user_daily_key, "input_tokens", input_tokens)
-        pipe.hincrbyfloat(user_daily_key, "output_tokens", output_tokens)
-
-        # Set expiration
-        pipe.expire(daily_key, 604800)  # 7 days
-        pipe.expire(user_daily_key, 604800)
-        pipe.expire(month_key, 7776000)  # 90 days
-
-        await pipe.execute()
+        await self.db.commit()
 
         return total_cost
 
     async def check_limits(self, user_id: int) -> Dict[str, Any]:
         """Check if within cost limits"""
 
-        today = date.today().isoformat()
-        month_key = f"cost:{date.today().strftime('%Y-%m')}"
-        daily_key = f"cost:{today}"
-        user_daily_key = f"user_cost:{user_id}:{today}"
+        today = date.today()
+        month_start = today.replace(day=1)
+        month_key = today.strftime('%Y-%m')
 
-        # Get costs
-        pipe = self.redis_client.pipeline()
-        pipe.hget(daily_key, "total")
-        pipe.hget(month_key, "total")
-        pipe.hget(user_daily_key, "total")
-        global_daily, global_monthly, user_daily = pipe.execute()
+        # Get user daily cost
+        result = await self.db.execute(
+            text("""
+                SELECT total_cost
+                FROM cost_tracking
+                WHERE user_id = :user_id AND date = :today
+            """),
+            {"user_id": user_id, "today": today}
+        )
+        user_daily_cost = float(result.scalar() or 0)
+
+        # Get global daily cost
+        result = await self.db.execute(
+            text("""
+                SELECT total_cost
+                FROM cost_tracking
+                WHERE user_id IS NULL AND date = :today
+            """),
+            {"today": today}
+        )
+        global_daily_cost = float(result.scalar() or 0)
+
+        # Get global monthly cost
+        result = await self.db.execute(
+            text("""
+                SELECT SUM(total_cost)
+                FROM cost_tracking
+                WHERE month = :month
+            """),
+            {"month": month_key}
+        )
+        global_monthly_cost = float(result.scalar() or 0)
 
         return {
-            "user_daily_cost": float(user_daily or 0),
-            "global_daily_cost": float(global_daily or 0),
-            "global_monthly_cost": float(global_monthly or 0),
+            "user_daily_cost": user_daily_cost,
+            "global_daily_cost": global_daily_cost,
+            "global_monthly_cost": global_monthly_cost,
             "daily_limit": self.daily_limit,
             "monthly_limit": self.monthly_limit,
-            "user_daily_remaining": max(0, self.daily_limit - float(user_daily or 0)),
-            "within_daily_limit": float(user_daily or 0) < self.daily_limit,
-            "within_monthly_limit": float(global_monthly or 0) < self.monthly_limit
+            "user_daily_remaining": max(0, self.daily_limit - user_daily_cost),
+            "within_daily_limit": user_daily_cost < self.daily_limit,
+            "within_monthly_limit": global_monthly_cost < self.monthly_limit
         }
 
     async def get_user_costs(
@@ -1037,25 +1280,31 @@ class CostTracker:
     ) -> Dict[str, Any]:
         """Get cost usage report for specific user"""
 
-        from datetime import timedelta
-
         report = {"days": [], "total_cost": 0, "total_tokens": 0}
 
         for i in range(days):
             day = (date.today() - timedelta(days=i)).isoformat()
-            key = f"user_cost:{user_id}:{day}"
 
-            day_data = self.redis_client.hgetall(key)
-            if day_data:
-                day_cost = float(day_data.get(b"total", 0))
-                day_tokens = int(day_data.get(b"input_tokens", 0)) + int(day_data.get(b"output_tokens", 0))
+            result = await self.db.execute(
+                text("""
+                    SELECT total_cost, input_tokens, output_tokens
+                    FROM cost_tracking
+                    WHERE user_id = :user_id AND date = :date
+                """),
+                {"user_id": user_id, "date": day}
+            )
+            row = result.fetchone()
+
+            if row:
+                day_cost, day_input, day_output = row
+                day_tokens = day_input + day_output
 
                 report["days"].append({
                     "date": day,
-                    "cost": day_cost,
+                    "cost": float(day_cost),
                     "tokens": day_tokens
                 })
-                report["total_cost"] += day_cost
+                report["total_cost"] += float(day_cost)
                 report["total_tokens"] += day_tokens
 
         return report
@@ -1063,42 +1312,70 @@ class CostTracker:
     async def get_all_users_costs(
         self,
         days: int = 7
-    ) -> Dict[str, Dict[str, Any]]:
+    ) -> Dict[int, Dict[str, Any]]:
         """Get cost usage for all users (admin only)"""
 
-        from datetime import timedelta
-
         all_user_costs = {}
+        start_date = date.today() - timedelta(days=days)
 
-        for i in range(days):
-            day = (date.today() - timedelta(days=i)).isoformat()
-            pattern = f"user_cost:*:{day}"
+        result = await self.db.execute(
+            text("""
+                SELECT
+                    user_id,
+                    date,
+                    total_cost,
+                    input_tokens,
+                    output_tokens
+                FROM cost_tracking
+                WHERE user_id IS NOT NULL AND date >= :start_date
+                ORDER BY user_id, date DESC
+            """),
+            {"start_date": start_date}
+        )
 
-            keys = self.redis_client.keys(pattern)
+        for row in result:
+            user_id, day_date, cost, input_tokens, output_tokens = row
 
-            for key in keys:
-                # Extract user_id from key
-                user_id_str = key.decode().split(":")[1]
-                user_id = int(user_id_str)
+            if user_id not in all_user_costs:
+                all_user_costs[user_id] = {
+                    "total_cost": 0,
+                    "total_tokens": 0,
+                    "days": []
+                }
 
-                day_data = self.redis_client.hgetall(key)
-                if day_data:
-                    day_cost = float(day_data.get(b"total", 0))
-
-                    if user_id not in all_user_costs:
-                        all_user_costs[user_id] = {
-                            "total_cost": 0,
-                            "total_tokens": 0,
-                            "days": []
-                        }
-
-                    all_user_costs[user_id]["total_cost"] += day_cost
-                    all_user_costs[user_id]["days"].append({
-                        "date": day,
-                        "cost": day_cost
-                    })
+            all_user_costs[user_id]["total_cost"] += float(cost)
+            all_user_costs[user_id]["total_tokens"] += input_tokens + output_tokens
+            all_user_costs[user_id]["days"].append({
+                "date": day_date.isoformat(),
+                "cost": float(cost)
+            })
 
         return all_user_costs
+```
+
+### 5.4 Cost Data Cleanup
+
+```python
+# backend/utils/cache_cleanup.py (extend existing cleanup job)
+
+    async def cleanup_cost_tracking(self, retention_days: int = 90):
+        """Delete cost tracking data older than retention period"""
+        await self.db.execute(
+            text(f"""
+                DELETE FROM cost_tracking
+                WHERE date < NOW() - INTERVAL '{retention_days} days'
+            """)
+        )
+        await self.db.commit()
+        print(f"Cleaned up cost tracking data older than {retention_days} days")
+
+    async def refresh_materialized_views(self):
+        """Refresh materialized views concurrently (non-blocking)"""
+        await self.db.execute(
+            text("REFRESH MATERIALIZED VIEW CONCURRENTLY monthly_cost_summary")
+        )
+        await self.db.commit()
+        print("Refreshed monthly cost summary materialized view")
 ```
 
 ---
@@ -1183,7 +1460,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.confluence.search import ConfluenceSearchService
 from app.confluence.content import ConfluenceContentService
 from app.llm.client import LLMClient
-from app.llm.cost_tracker import CostTracker
+from app.llm.cost_tracker import PostgresCostTracker
 from app.core.deps import get_db, get_current_user
 from app.schemas.chat import ChatRequest
 from app.services.preference_service import PreferenceService
@@ -1202,7 +1479,7 @@ async def chat(
     """Main RAG chat endpoint with streaming"""
 
     # 1. Check cost limits
-    cost_tracker = CostTracker()
+    cost_tracker = PostgresCostTracker(db)
     limits = await cost_tracker.check_limits(current_user["id"])
 
     if not limits["within_daily_limit"]:
@@ -1350,7 +1627,7 @@ from sqlalchemy import select, func
 from app.core.deps import get_db, get_current_user, require_admin
 from app.services.user_service import UserService
 from app.services.confluence_service import ConfluenceService
-from app.llm.cost_tracker import CostTracker
+from app.llm.cost_tracker import PostgresCostTracker
 from app.schemas.admin import (
     UserListResponse,
     ConfigUpdate,
@@ -1405,7 +1682,7 @@ async def get_cost_report(
     db: AsyncSession = Depends(get_db)
 ):
     """Get cost report for all users"""
-    cost_tracker = CostTracker()
+    cost_tracker = PostgresCostTracker(db)
     report = await cost_tracker.get_all_users_costs(days=days)
 
     # Add user details
@@ -1426,7 +1703,7 @@ async def get_user_cost_report(
     db: AsyncSession = Depends(get_db)
 ):
     """Get cost report for specific user"""
-    cost_tracker = CostTracker()
+    cost_tracker = PostgresCostTracker(db)
     return await cost_tracker.get_user_costs(user_id, days)
 
 @router.put("/config/llm")
@@ -1805,8 +2082,6 @@ spec:
             secretKeyRef:
               name: app-secrets
               key: database-url
-        - name: REDIS_URL
-          value: "redis://redis-service:6379/0"
         - name: JWT_SECRET_KEY
           valueFrom:
             secretKeyRef:
@@ -1817,6 +2092,14 @@ spec:
             secretKeyRef:
               name: app-secrets
               key: encryption-key
+
+        # Cache cleanup configuration
+        - name: CACHE_CLEANUP_INTERVAL_MINUTES
+          value: "10"
+        - name: COST_DATA_RETENTION_DAYS
+          value: "90"
+        - name: RATE_LIMIT_COUNTER_RETENTION_MINUTES
+          value: "5"
         # Confluence instances
         - name: CONFLUENCE_INSTANCES
           valueFrom:
@@ -2003,16 +2286,108 @@ stringData:
 
 | Phase | Duration | Deliverables |
 |--------|----------|--------------|
-| 1. Foundation | 1 week | Config system, project structure, database models, encryption |
+| 1. Foundation | 1 week | Config system, project structure, database models (including rate_limit_counters, cost_tracking), encryption |
 | 2. Authentication | 1 week | JWT auth, OAuth2 flow, token storage, SSO login |
-| 3. Confluence Integration | 1 week | Multi-instance client, CQL search, preferences, rate limiting |
+| 3. Confluence Integration | 1 week | Multi-instance client, CQL search, preferences, PostgreSQL rate limiting |
 | 4. User Preferences | 1 week | Allowlist/blocklist, preference endpoints, React UI |
-| 5. LLM & Cost Control | 1 week | LLM client, cost tracker, rate limiting |
+| 5. LLM & Cost Control | 1 week | LLM client, PostgreSQL cost tracker, cleanup jobs |
 | 6. Chat API | 1 week | Streaming chat, context building, error handling |
 | 7. Admin Endpoints | 1 week | User management, cost reports, config management |
 | 8. React Frontend | 1 week | Chat UI, instance selector, admin dashboard |
-| 9. K8s Deployment | 1 week | Dockerfiles, manifests, HPA, monitoring |
-| **Total** | **9 weeks** | **Production-ready system** |
+| 9. K8s Deployment | 1 week | Dockerfiles, manifests (no Redis), HPA, monitoring |
+| **Total** | **9 weeks** | **Production-ready system with PostgreSQL-only caching** |
+
+---
+
+## PostgreSQL-Only Caching Architecture
+
+### Design Decision
+
+This application uses PostgreSQL for all caching requirements (rate limiting and cost tracking) instead of Redis. This decision was made to:
+
+- **Reduce Complexity**: Eliminate Redis as an additional service to manage
+- **Lower Cost**: No Redis instance/database subscription costs
+- **Simplify Deployment**: Fewer Kubernetes resources and simpler docker-compose setup
+- **Consistent Data Source**: Single database for all persistence needs
+- **Sufficient Performance**: PostgreSQL can handle the expected low user count workload
+
+### Implementation Details
+
+#### 1. Rate Limiting with PostgreSQL
+
+**Table**: `rate_limit_counters` (UNLOGGED)
+
+- **UNLOGGED Table**: Faster performance with no WAL overhead
+- **Acceptable Data Loss**: Rate limit counters can rebuild automatically
+- **Advisory Locks**: PostgreSQL advisory locks ensure atomic increments
+- **1-Minute Windows**: Time-bucketed counters for rate limiting
+- **Automatic Cleanup**: Background job removes counters older than 5 minutes
+
+**Performance**: ~5-10ms per rate limit check with proper indexing
+
+#### 2. Cost Tracking with PostgreSQL
+
+**Table**: `cost_tracking` (regular table)
+
+- **ACID Compliant**: Ensures financial data accuracy and durability
+- **UPSERT Operations**: Efficient increment using ON CONFLICT
+- **Dual Tracking**: Per-user costs + global aggregates
+- **Materialized View**: Optional monthly summary for fast queries
+- **Retention Policy**: 90-day data retention with scheduled cleanup
+
+**Performance**: ~5-10ms per cost tracking operation
+
+#### 3. Background Maintenance
+
+**Cleanup Jobs** (using APScheduler):
+
+- **Rate Limit Cleanup**: Every 10 minutes, remove counters older than 5 minutes
+- **Cost Data Retention**: Daily job, delete records older than 90 days
+- **Materialized View Refresh**: Hourly concurrent refresh of monthly summaries
+
+#### 4. PostgreSQL Tuning
+
+Recommended settings for this workload:
+
+```yaml
+shared_buffers: 256MB              # Keep rate limit counters in memory
+effective_cache_size: 1GB          # Assume OS caches hot data
+maintenance_work_mem: 64MB          # Faster VACUUM/ANALYZE
+checkpoint_completion_target: 0.9   # Spread checkpoints
+wal_compression: on                # Reduce WAL size
+max_connections: 100               # Sufficient for low user count
+```
+
+### Trade-offs and Mitigations
+
+| Aspect | PostgreSQL Approach | Redis Approach | Notes |
+|--------|-------------------|---------------|-------|
+| **Performance** | Fast (~5-10ms) | Very Fast (<5ms) | PostgreSQL is sufficient for low user count |
+| **Durability** | Yes (rate limit counters can be UNLOGGED) | Optional | Cost tracking uses regular tables for durability |
+| **Scalability** | Vertical + Read Replicas | Horizontal | Single node sufficient for typical RAG workload |
+| **TTL** | Manual (background job) | Built-in | Simple to implement with APScheduler |
+| **Setup** | No extra service | Additional service | PostgreSQL already required for main data |
+| **Memory** | Disk + Buffer Cache | In-memory | PostgreSQL buffer cache provides in-memory speed for hot data |
+| **Atomic Ops** | Advisory Locks | Native | Slightly more complex but achievable |
+| **Cost** | No extra cost | Extra cost | Eliminates Redis subscription |
+
+### Monitoring
+
+Track these metrics for PostgreSQL caching:
+
+- `rate_limit_counters` table size (should be small, < 1000 rows)
+- `cost_tracking` query performance
+- Cleanup job execution time and errors
+- PostgreSQL advisory lock contention (should be minimal)
+- Buffer cache hit ratio for cache tables
+
+### Rollback Plan
+
+If PostgreSQL caching proves insufficient, consider:
+
+1. **Re-add Redis**: Original implementation can be restored
+2. **Hybrid Approach**: Use PostgreSQL for cost tracking (durability needed), Redis for rate limiting (performance critical)
+3. **Optimize PostgreSQL**: Add read replicas, increase shared_buffers, tune connection pooling
 
 ---
 
@@ -2038,13 +2413,16 @@ stringData:
 - Per-instance rate limiting for default spaces
 - Per-user rate limiting for SSO-authenticated users
 - 429 handling with exponential backoff
-- Token bucket algorithm
+- PostgreSQL-based counters with advisory locks for atomicity
+- Automatic cleanup of expired counters (5-minute retention)
 
 ✅ **Cost Tracking**
-- Per-user cost monitoring
+- Per-user cost monitoring in PostgreSQL
 - Configurable daily/monthly limits
 - Admin cost reports
 - Real-time cost visibility
+- Materialized views for monthly summaries
+- ACID-compliant financial data
 
 ✅ **Admin Features**
 - User management (create, update roles)
@@ -2057,7 +2435,8 @@ stringData:
 - Scalable deployment with HPA
 - ConfigMaps and Secrets for configuration
 - Health checks and resource limits
-- Redis for caching and rate limiting
+- PostgreSQL-only persistence (no Redis)
+- Background cleanup jobs for cache maintenance
 
 ---
 
