@@ -38,7 +38,7 @@ The backend is built with Python and FastAPI.
 #### Prerequisites
 
 -   Python 3.12+
--   Poetry (for dependency management)
+-   `uv` (for dependency management). Install it via `pip install uv` or `curl -LsSf https://astral.sh/uv/install.sh | sh`.
 
 #### Installation
 
@@ -47,9 +47,9 @@ The backend is built with Python and FastAPI.
     cd /home/titu/sources/py-workspace/py_conf_rag
     ```
 
-2.  Install backend dependencies using poetry:
+2.  Install backend dependencies using uv:
     ```bash
-    poetry install
+    uv pip install .
     ```
 
 3.  Set up environment variables. Copy the `.env.example` file to `.env` in the `backend/` directory and fill in the required values.
